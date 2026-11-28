@@ -1,10 +1,8 @@
 ---
-version: 2.2.2
+version: 2.3.0
 description: ESP-IDF I2C master thread-safe utilities
 license: MIT
-dependencies:
-  esp-idf-lib/esp_idf_lib_helpers:
-    version: "*"
+dependencies: {}
 maintainers:
   - Ruslan V. Uss (@UncleRus) <unclerus@gmail.com>
   - Piotr P. (@quinkq)

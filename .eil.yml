@@ -1,6 +1,6 @@
 name: i2cdev
 description: ESP-IDF I2C master thread-safe utilities
-version: 2.2.2
+version: 2.3.0
 groups:
   - common
 code_owners:
@@ -10,7 +10,6 @@ code_owners:
 depends:
   - driver
   - freertos
-  - esp_idf_lib_helpers
 thread_safe: yes
 license: MIT
 copyrights:
