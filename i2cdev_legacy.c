@@ -30,7 +30,6 @@
  * Updated 2025 by quinkq to use newer ESP-IDF I2C master driver API
  * MIT Licensed as described in the file LICENSE
  */
-#include "esp_idf_lib_helpers.h" // For HELPER_TARGET_IS_ESP32 etc.
 #include "i2cdev.h"              // Common header
 #include <driver/i2c.h>          // Legacy I2C driver
 #include <esp_log.h>
@@ -38,9 +37,7 @@
 #include <freertos/task.h>
 #include <inttypes.h>
 #include <sdkconfig.h>
-#if !HELPER_TARGET_IS_ESP8266
 #include <soc/clk_tree_defs.h> // For APB_CLK_FREQ
-#endif
 #include <string.h>
 
 static const char *TAG = "i2cdev_legacy";
@@ -383,12 +380,7 @@ esp_err_t i2c_dev_give_mutex(i2c_dev_t *dev)
 
 inline static bool cfg_equal(const i2c_config_t *a, const i2c_config_t *b)
 {
-    bool clock_equal;
-#ifdef CONFIG_IDF_TARGET_ESP8266
-    clock_equal = (a->clk_stretch_tick == b->clk_stretch_tick);
-#else
-    clock_equal = (a->master.clk_speed == b->master.clk_speed);
-#endif
+    bool clock_equal = (a->master.clk_speed == b->master.clk_speed);
 
     return a->mode == b->mode && a->scl_io_num == b->scl_io_num && a->sda_io_num == b->sda_io_num && a->scl_pullup_en == b->scl_pullup_en && a->sda_pullup_en == b->sda_pullup_en && clock_equal;
     // Note: Ignoring clk_flags for comparison as it might not be consistently set by users
@@ -471,16 +463,8 @@ static esp_err_t i2c_setup_port(i2c_dev_t *dev)
                                 .scl_pullup_en = dev->cfg.scl_pullup_en ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE
                               };
 
-#ifdef CONFIG_IDF_TARGET_ESP8266
-    // ESP8266 uses clk_stretch_tick instead of master.clk_speed
-    // Clock speed will be handled during driver installation
-    uint32_t desired_speed = dev->cfg.master.clk_speed > 0 ? dev->cfg.master.clk_speed : 400000;
-    ESP_LOGD(TAG, "Final I2C config for port %d: SDA=%d, SCL=%d, speed=%lu (ESP8266)", dev->port, legacy_cfg.sda_io_num, legacy_cfg.scl_io_num, (unsigned long)desired_speed);
-#else
-    // ESP32 family uses master.clk_speed
     legacy_cfg.master.clk_speed = dev->cfg.master.clk_speed > 0 ? dev->cfg.master.clk_speed : 400000;
     ESP_LOGD(TAG, "Final I2C config for port %d: SDA=%d, SCL=%d, speed=%lu", dev->port, legacy_cfg.sda_io_num, legacy_cfg.scl_io_num, (unsigned long)legacy_cfg.master.clk_speed);
-#endif
 
 #ifdef CONFIG_IDF_TARGET_ESP32
     legacy_cfg.clk_flags = 0;
@@ -503,8 +487,7 @@ static esp_err_t i2c_setup_port(i2c_dev_t *dev)
 
         vTaskDelay(1);
 
-// Target-specific driver installation/configuration sequence
-#if HELPER_TARGET_IS_ESP32
+// The order of the two calls changed in ESP-IDF 5.1
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
         ESP_LOGD(TAG, "Using IDF >= 5.1.0 driver install order for ESP32 family");
         err = i2c_driver_install(dev->port, legacy_cfg.mode, 0, 0, 0);
@@ -513,29 +496,12 @@ static esp_err_t i2c_setup_port(i2c_dev_t *dev)
             err = i2c_param_config(dev->port, &legacy_cfg);
         }
 #else
-        ESP_LOGD(TAG, "Using IDF < 5.1.0 driver install order for ESP32 family");
+        ESP_LOGD(TAG, "Using IDF < 5.1.0 driver install order");
         err = i2c_param_config(dev->port, &legacy_cfg);
         if (err == ESP_OK)
         {
             err = i2c_driver_install(dev->port, legacy_cfg.mode, 0, 0, 0);
         }
-#endif
-#elif HELPER_TARGET_IS_ESP8266
-        ESP_LOGD(TAG, "Using ESP8266 specific driver installation");
-        legacy_cfg.clk_stretch_tick = dev->timeout_ticks ? dev->timeout_ticks : I2CDEV_MAX_STRETCH_TIME;
-        err = i2c_driver_install(dev->port, legacy_cfg.mode);
-        if (err == ESP_OK)
-        {
-            err = i2c_param_config(dev->port, &legacy_cfg);
-        }
-        // ESP8266 note: Clock speed is not directly configurable through i2c_config_t
-        // The desired speed was: %lu Hz", desired_speed
-#else
-        // If legacy mode is off, and target detection fails, this avoids a compile error.
-        // The legacy driver just won't support any target in this case.
-        ESP_LOGW(TAG, "i2cdev_legacy.c: No specific target (ESP32/ESP32-S2/ESP32-S3/ESP32-C3/ESP32-C6/ESP8266) detected "
-                      "for driver installation. Legacy driver might be inactive or misconfigured.");
-        err = ESP_ERR_NOT_SUPPORTED; // Indicate that setup can't proceed.
 #endif
 
         if (err != ESP_OK)
@@ -563,8 +529,7 @@ static esp_err_t i2c_setup_port(i2c_dev_t *dev)
         dev->scl_pin = states[dev->port].config.scl_io_num;
     }
 
-// Part 2: Timeout Configuration (ESP32 family specific hardware timeout)
-#if HELPER_TARGET_IS_ESP32
+    // Part 2: hardware timeout of the legacy driver
     int current_timeout_hw;
     err = i2c_get_timeout(dev->port, &current_timeout_hw);
     if (err != ESP_OK)
@@ -584,7 +549,6 @@ static esp_err_t i2c_setup_port(i2c_dev_t *dev)
         }
         ESP_LOGD(TAG, "HW Timeout: ticks = %" PRIu32 " (%" PRIu32 " usec) on port %d", timeout_ticks_val, timeout_ticks_val / 80, dev->port);
     }
-#endif
 
     return ESP_OK;
 }

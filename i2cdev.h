@@ -49,7 +49,6 @@
 #define __I2CDEV_H__
 
 #include <esp_err.h>
-#include <esp_idf_lib_helpers.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <esp_idf_version.h>
@@ -72,9 +71,6 @@ typedef enum
 
 // Clock stretching timeout for the legacy driver only: i2cdev_legacy.c uses it
 // when dev->timeout_ticks is 0. The i2c_master based driver has no such knob.
-#if HELPER_TARGET_IS_ESP8266
-#define I2CDEV_MAX_STRETCH_TIME 0xffffffff
-#else
 #include <soc/i2c_reg.h> // For I2C_TIME_OUT_VALUE_V, etc.
 #if defined(I2C_TIME_OUT_VALUE_V)
 #define I2CDEV_MAX_STRETCH_TIME I2C_TIME_OUT_VALUE_V
@@ -83,7 +79,6 @@ typedef enum
 #else
 #define I2CDEV_MAX_STRETCH_TIME 0x00ffffff
 #endif
-#endif /* HELPER_TARGET_IS_ESP8266 */
 
 #ifndef CONFIG_I2CDEV_TIMEOUT
 #define CONFIG_I2CDEV_TIMEOUT 1000 // Default 1 second timeout
