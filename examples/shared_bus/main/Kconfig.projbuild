@@ -1,0 +1,21 @@
+menu "Shared bus example"
+
+    config EXAMPLE_I2C_CLOCK_HZ
+        int "I2C clock frequency, Hz"
+        default 100000
+
+    config EXAMPLE_OTHER_ADDR
+        hex "Address of the device the other component talks to"
+        default 0x48
+
+    config EXAMPLE_OTHER_REG
+        hex "Register the other component reads"
+        default 0x01
+
+    config EXAMPLE_ROUNDS
+        int "How many rounds to run"
+        default 5
+
+    rsource "../../../Kconfig.i2c"
+
+endmenu
