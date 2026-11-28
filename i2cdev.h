@@ -7,8 +7,13 @@
  *
  * Thread safety is per device descriptor: every access to a device must be
  * performed under I2C_DEV_TAKE_MUTEX()/I2C_DEV_GIVE_MUTEX(). The bus itself is
- * serialised by the ESP-IDF I2C driver. With CONFIG_I2CDEV_NOLOCK enabled no
- * per-device mutex exists and serialisation becomes the caller's responsibility.
+ * serialised by the ESP-IDF I2C driver.
+
+ * @c CONFIG_I2CDEV_NOLOCK belongs to the legacy implementation: it removes
+ * every mutex there (device and port alike) and makes the locking macros
+ * no-ops that do not even touch a semaphore, which is what allows the devices
+ * to be accessed from interrupt context. The i2c_master based implementation
+ * always has its mutexes and cannot be built with that option.
  *
  * This header is served by two implementations, selected by the build system:
  * i2cdev.c (new i2c_master driver, ESP-IDF v5.3 and later, unless legacy is
@@ -140,15 +145,25 @@ typedef enum
  * - dev->scl_pin: actual SCL pin used by the bus
  *
  * @note dev->mutex is NOT populated automatically: it is created by
- *       i2c_dev_create_mutex() and does not exist at all with
- *       CONFIG_I2CDEV_NOLOCK enabled.
+ *       i2c_dev_create_mutex() and does not exist at all in the legacy
+ *       implementation with CONFIG_I2CDEV_NOLOCK enabled.
  *
  * @note dev->cfg.clk_flags exists only to keep the i2c_config_t compatible
  *       layout; both implementations ignore it.
  *
- * @note One port is bound to one pin pair: the first operation fixes SDA/SCL
- *       for the port, and a device that asks for other pins on the same port
- *       fails with ESP_ERR_INVALID_STATE.
+ * @note One port is bound to one pin pair, but the two implementations react
+ *       to a mismatch differently. The i2c_master based one fixes SDA/SCL on the
+ *       first operation and rejects a device that asks for other pins with
+ *       ESP_ERR_INVALID_STATE. The legacy one reconfigures the port for the new
+ *       pins, which changes the wiring for every device already on that port;
+ *       keep one pin pair per port with the legacy implementation.
+ *
+ * @note Clock speed is per port in the legacy implementation, and it is fixed
+ *       when the driver is installed: the port runs at the
+ *       @c cfg.master.clk_speed of the device that installed it, and the values
+ *       requested by other devices on that port are not applied (the difference
+ *       is logged at debug level). The i2c_master based implementation sets the
+ *       speed per device.
  *
  * @note 10-bit addressing requires SOC_I2C_SUPPORT_10BIT_ADDR; elsewhere
  *       addr_bit_len is forced to 7-bit (the driver logs a warning).
@@ -174,7 +189,7 @@ typedef struct
     i2c_addr_bit_len_t addr_bit_len; //!< Address format: I2C_ADDR_BIT_LEN_7 (default) or I2C_ADDR_BIT_LEN_10 where SOC_I2C_SUPPORT_10BIT_ADDR
 
     // ═══ Library Internal State ═══
-    SemaphoreHandle_t mutex; //!< Device mutex - Created by i2c_dev_create_mutex(), unused with CONFIG_I2CDEV_NOLOCK
+    SemaphoreHandle_t mutex; //!< Device mutex - Created by i2c_dev_create_mutex(), absent with CONFIG_I2CDEV_NOLOCK (legacy only)
     void *dev_handle;        //!< Device handle - Modern driver only, created lazily (when actual I2C operation is performed)
     int sda_pin;             //!< Actual SDA pin used - Populated after port setup
     int scl_pin;             //!< Actual SCL pin used - Populated after port setup
@@ -220,6 +235,11 @@ esp_err_t i2cdev_init(void);
  * @note Call this when no more I2C operations will be performed
  * to clean up resources.
  *
+ * @warning The buses are released as they are found, so this call must not run
+ *          while another task is still using the component: a transaction that
+ *          has already started is not waited for. Stop the users of i2cdev
+ *          first, then call i2cdev_done().
+ *
  * @note Cleanup is best effort and may be partial. If a bus or one of its
  *       devices cannot be released (for example, the bus was handed out via
  *       i2cdev_get_shared_handle() and is still used by another component), the
@@ -252,8 +272,8 @@ esp_err_t i2cdev_done(void);
  * @param dev Pointer to device descriptor
  * @return `ESP_OK` on success, `ESP_ERR_INVALID_ARG` if @p dev is NULL,
  *         `ESP_ERR_NO_MEM` if the device mutex could not be created. With
- *         @c CONFIG_I2CDEV_NOLOCK no mutex is created, so this call cannot fail
- *         with `ESP_ERR_NO_MEM` in that configuration.
+ *         @c CONFIG_I2CDEV_NOLOCK (legacy implementation only) no mutex is
+ *         created, so this call cannot fail with `ESP_ERR_NO_MEM` there.
  */
 esp_err_t i2c_dev_create_mutex(i2c_dev_t *dev);
 
@@ -270,8 +290,9 @@ esp_err_t i2c_dev_create_mutex(i2c_dev_t *dev);
  *       preserved instead of being dropped: the failure is reported and the
  *       operation can be retried.
  *
- * @note With @c CONFIG_I2CDEV_NOLOCK enabled no per-device mutex exists, but the
- *       cleanup described above is still performed in that configuration.
+ * @note With @c CONFIG_I2CDEV_NOLOCK enabled (legacy implementation only) no
+ *       per-device mutex exists, but the cleanup described above is still
+ *       performed.
  *
  * @note If the descriptor's port is out of range, or i2cdev_init() was never
  *       called, nothing port-scoped can be cleaned up: the call logs a warning,
@@ -288,8 +309,8 @@ esp_err_t i2c_dev_delete_mutex(i2c_dev_t *dev);
 /**
  * @brief Take device mutex
  *
- * @note With @c CONFIG_I2CDEV_NOLOCK enabled this is a no-op that returns
- *       `ESP_OK`.
+ * @note With @c CONFIG_I2CDEV_NOLOCK enabled (legacy implementation only) this
+ *       is a no-op that returns `ESP_OK` without touching a semaphore.
  *
  * @param dev Pointer to device descriptor
  * @return `ESP_OK` on success, `ESP_ERR_INVALID_ARG` if @p dev is NULL,
@@ -302,8 +323,8 @@ esp_err_t i2c_dev_take_mutex(i2c_dev_t *dev);
 /**
  * @brief Give device mutex
  *
- * @note With @c CONFIG_I2CDEV_NOLOCK enabled this is a no-op that returns
- *       `ESP_OK`.
+ * @note With @c CONFIG_I2CDEV_NOLOCK enabled (legacy implementation only) this
+ *       is a no-op that returns `ESP_OK` without touching a semaphore.
  *
  * @param dev Pointer to device descriptor
  * @return `ESP_OK` on success, `ESP_ERR_INVALID_ARG` if @p dev is NULL,
@@ -331,7 +352,7 @@ esp_err_t i2c_dev_give_mutex(i2c_dev_t *dev);
  *         taken. If the bus answered but the device did not ACK, the error comes
  *         from the I2C driver (typically `ESP_ERR_NOT_FOUND` or `ESP_ERR_TIMEOUT`).
  */
-esp_err_t i2c_dev_check_present(const i2c_dev_t *dev);
+esp_err_t i2c_dev_check_present(i2c_dev_t *dev);
 
 /**
  * @brief Check the availability of a device on the I2C bus
@@ -350,7 +371,7 @@ esp_err_t i2c_dev_check_present(const i2c_dev_t *dev);
  *         error reported by the I2C driver (`ESP_ERR_NOT_FOUND` when the device
  *         does not ACK).
  */
-esp_err_t i2c_dev_probe(const i2c_dev_t *dev, i2c_dev_type_t operation_type);
+esp_err_t i2c_dev_probe(i2c_dev_t *dev, i2c_dev_type_t operation_type);
 
 /**
  * @brief Read from device
@@ -376,7 +397,7 @@ esp_err_t i2c_dev_probe(const i2c_dev_t *dev, i2c_dev_type_t operation_type);
  *       `ESP_ERR_INVALID_ARG`. In the worst case the call blocks for about four
  *       times @c CONFIG_I2CDEV_TIMEOUT plus the backoff delays.
  */
-esp_err_t i2c_dev_read(const i2c_dev_t *dev, const void *out_data, size_t out_size, void *in_data, size_t in_size);
+esp_err_t i2c_dev_read(i2c_dev_t *dev, const void *out_data, size_t out_size, void *in_data, size_t in_size);
 
 /**
  * @brief Write to device
@@ -397,7 +418,7 @@ esp_err_t i2c_dev_read(const i2c_dev_t *dev, const void *out_data, size_t out_si
  *
  * @note The retry policy is the same as in i2c_dev_read().
  */
-esp_err_t i2c_dev_write(const i2c_dev_t *dev, const void *out_reg, size_t out_reg_size, const void *out_data, size_t out_size);
+esp_err_t i2c_dev_write(i2c_dev_t *dev, const void *out_reg, size_t out_reg_size, const void *out_data, size_t out_size);
 
 /**
  * @brief Read from device register (8-bit register address)
@@ -416,7 +437,7 @@ esp_err_t i2c_dev_write(const i2c_dev_t *dev, const void *out_reg, size_t out_re
  *       repeated START of the read. The retry policy is the same as in
  *       i2c_dev_read().
  */
-esp_err_t i2c_dev_read_reg(const i2c_dev_t *dev, uint8_t reg, void *data, size_t size);
+esp_err_t i2c_dev_read_reg(i2c_dev_t *dev, uint8_t reg, void *data, size_t size);
 
 /**
  * @brief Write to device register (8-bit register address)
@@ -435,7 +456,7 @@ esp_err_t i2c_dev_read_reg(const i2c_dev_t *dev, uint8_t reg, void *data, size_t
  *       only the register byte use i2c_dev_write(dev, &reg, 1, NULL, 0). The
  *       retry policy is the same as in i2c_dev_read().
  */
-esp_err_t i2c_dev_write_reg(const i2c_dev_t *dev, uint8_t reg, const void *data, size_t size);
+esp_err_t i2c_dev_write_reg(i2c_dev_t *dev, uint8_t reg, const void *data, size_t size);
 
 /**
  * @brief Get shared I2C bus handle for external ESP-IDF components
@@ -518,8 +539,8 @@ esp_err_t i2cdev_get_shared_handle(i2c_port_t port, void **bus_handle);
 /**
  * @brief Take device mutex with error checking
  *
- * @note With @c CONFIG_I2CDEV_NOLOCK enabled this is a no-op that returns
- *       @c ESP_OK; only @p dev is validated.
+ * @note With @c CONFIG_I2CDEV_NOLOCK enabled (legacy implementation only) this
+ *       is a no-op that returns @c ESP_OK; only @p dev is validated.
  */
 #define I2C_DEV_TAKE_MUTEX(dev)                                                                                                                                                                        \
     do                                                                                                                                                                                                 \
@@ -533,8 +554,8 @@ esp_err_t i2cdev_get_shared_handle(i2c_port_t port, void **bus_handle);
 /**
  * @brief Give device mutex with error checking
  *
- * @note With @c CONFIG_I2CDEV_NOLOCK enabled this is a no-op that returns
- *       @c ESP_OK; only @p dev is validated.
+ * @note With @c CONFIG_I2CDEV_NOLOCK enabled (legacy implementation only) this
+ *       is a no-op that returns @c ESP_OK; only @p dev is validated.
  */
 #define I2C_DEV_GIVE_MUTEX(dev)                                                                                                                                                                        \
     do                                                                                                                                                                                                 \
@@ -550,7 +571,8 @@ esp_err_t i2cdev_get_shared_handle(i2c_port_t port, void **bus_handle);
  *        ONLY on error.
  *
  * On success the mutex stays taken, so the caller must release it with
- * I2C_DEV_GIVE_MUTEX(). With @c CONFIG_I2CDEV_NOLOCK that release is a no-op.
+ * I2C_DEV_GIVE_MUTEX(). With @c CONFIG_I2CDEV_NOLOCK (legacy implementation
+ * only) that release is a no-op.
  */
 #define I2C_DEV_CHECK(dev, X)                                                                                                                                                                          \
     do                                                                                                                                                                                                 \
