@@ -55,16 +55,21 @@ config I2CDEV_TIMEOUT
     range 10 5000
     
 config I2CDEV_NOLOCK
-	bool "Disable per-device mutexes"
+	bool "Disable all locking (legacy driver only)"
 	default n
 	help
-		Disables the per-device mutex (dev->mutex) and makes
-		i2c_dev_take_mutex()/i2c_dev_give_mutex(), as well as the
-		I2C_DEV_TAKE_MUTEX/I2C_DEV_GIVE_MUTEX macros, no-ops.
+		Removes every mutex from the legacy driver: no per-device mutex
+		(dev->mutex) and no per-port mutex. i2c_dev_take_mutex(),
+		i2c_dev_give_mutex(), I2C_DEV_TAKE_MUTEX() and I2C_DEV_GIVE_MUTEX()
+		become no-ops without even touching a semaphore, so devices can be
+		accessed from interrupt context.
 
-		Bus-level management is not affected: the port mutex, device
-		handles and bus teardown in i2cdev_done() still run, so devices
-		are removed from the bus and the bus is released as usual.
+		This option exists for the legacy driver (driver/i2c.h) only: it is
+		the only implementation that can work without locks, and it is what
+		CONFIG_I2CDEV_USE_LEGACY_DRIVER selects on ESP-IDF versions before
+		v5.3. The i2c_master based driver always creates a per-device mutex
+		and a per-port state mutex; building it with this option enabled
+		fails with #error.
 
 		Use this option only when all access to each device is already
 		serialized by the caller, or when devices must be accessed from

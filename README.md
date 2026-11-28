@@ -53,6 +53,20 @@ port and honours `timeout_ticks`, while the new one keeps a dynamic device list
 and ignores that field. `CONFIG_I2CDEV_AUTO_ENABLE_PULLUPS` affects the new
 implementation only.
 
+Two more differences matter when a port is shared:
+
+| | `i2c_master` based | `i2cdev_legacy.c` |
+| --- | --- | --- |
+| Second device on a port with other pins | `ESP_ERR_INVALID_STATE` | the port is reconfigured for the new pins, which moves the wiring for every device already on it |
+| `cfg.master.clk_speed` | set per device | fixed when the driver is installed: the port runs at the speed of the device that installed it, the values of the other devices are ignored and only logged at debug level |
+
+`CONFIG_I2CDEV_NOLOCK` is a legacy-only option. There it removes every mutex -
+the per-device one and the per-port one - and turns the locking macros into
+no-ops that do not touch a semaphore at all, so the devices can be read from
+interrupt context. The `i2c_master` based implementation always has its
+per-device and per-port mutexes, and a build that selects it with
+`CONFIG_I2CDEV_NOLOCK=y` stops with `#error`.
+
 ## Quick start
 
 ```c
@@ -130,11 +144,13 @@ esp_err_t read_temperature(i2c_dev_t *dev, float *value)
 | `I2C_DEV_CHECK(dev, call)` | Runs `call`; on error releases the mutex and returns the error; on success the mutex stays taken |
 | `I2C_DEV_CHECK_LOGE(dev, call, msg, ...)` | Same, and logs the failure through `TAG` |
 
-`CONFIG_I2CDEV_NOLOCK` turns the per-device mutex off: the macros become
-no-ops and serialisation becomes the caller's job. Bus management, device
-handles and teardown still happen, so devices are removed and buses released as
-usual. Enable it only when the caller already serialises the device or when it
-must be accessed from an interrupt.
+`CONFIG_I2CDEV_NOLOCK` is a legacy-only option: it removes every mutex there,
+device and port alike, the macros become no-ops that never touch a semaphore,
+and serialisation becomes the caller's job - that is what makes interrupt
+context access possible. Bus management, device tracking and the teardown in
+`i2cdev_done()` still happen. The `i2c_master` based implementation cannot be
+built with the option enabled: it always has its mutexes, so the build stops
+with `#error`.
 
 ## Sharing the bus with other components
 
@@ -214,7 +230,7 @@ loop uses both.
 | `CONFIG_I2CDEV_DEFAULT_SCL_PIN` | `22` | SCL pin used when `scl_io_num` is `-1` |
 | `CONFIG_I2CDEV_MAX_DEVICES_PER_PORT` | `8` | Devices per port, legacy driver only |
 | `CONFIG_I2CDEV_TIMEOUT` | `1000` | Timeout of a mutex wait and of a transaction, milliseconds |
-| `CONFIG_I2CDEV_NOLOCK` | `n` | Disable the per-device mutex |
+| `CONFIG_I2CDEV_NOLOCK` | `n` | Remove all mutexes (legacy driver only) |
 
 ## API
 
