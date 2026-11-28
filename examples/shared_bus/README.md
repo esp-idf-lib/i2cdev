@@ -85,5 +85,6 @@ I (342) shared_bus: 0: i2cdev probe ESP_OK, other driver read 0x01: ESP_OK (0x85
 | `EXAMPLE_OTHER_REG` | 0x01 | Register it reads |
 | `EXAMPLE_ROUNDS` | 5 | How many rounds to run |
 
-The pins come from the shared `Kconfig.i2c` of the component, so the defaults are
-the usual ones for the selected chip.
+The pins are declared in `main/Kconfig.projbuild`, so the defaults are the usual
+ones for the selected chip and the example builds on its own, without the rest of
+the component's source tree.
