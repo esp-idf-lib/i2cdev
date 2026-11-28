@@ -43,6 +43,14 @@
 
 static const char *TAG = "i2cdev";
 
+// CONFIG_I2CDEV_NOLOCK exists for the legacy driver, where it removes every
+// mutex and allows the devices to be accessed from interrupt context. The
+// i2c_master based driver always has a per-device mutex and a per-port state
+// mutex, and stays unusable from an ISR, so the option makes no sense here.
+#if CONFIG_I2CDEV_NOLOCK
+#error "CONFIG_I2CDEV_NOLOCK is supported by the legacy driver only: select CONFIG_I2CDEV_USE_LEGACY_DRIVER or disable CONFIG_I2CDEV_NOLOCK"
+#endif
+
 // Fallback definition for platforms without 10-bit address support
 #ifndef I2C_ADDR_BIT_LEN_10
 #define I2C_ADDR_BIT_LEN_10 1
@@ -172,7 +180,6 @@ esp_err_t i2c_dev_create_mutex(i2c_dev_t *dev)
     if (!dev)
         return ESP_ERR_INVALID_ARG;
 
-#if !CONFIG_I2CDEV_NOLOCK
     ESP_LOGV(TAG, "[0x%02x at %d] Creating device mutex...", dev->addr, dev->port);
     if (dev->mutex)
     {
@@ -184,15 +191,12 @@ esp_err_t i2c_dev_create_mutex(i2c_dev_t *dev)
     if (!dev->mutex)
     {
         ESP_LOGE(TAG, "[0x%02x at %d] Could not create device mutex", dev->addr, dev->port);
-        return ESP_ERR_NO_MEM; // Use ESP_ERR_NO_MEM for memory allocation failures
+        return ESP_ERR_NO_MEM;
     }
 
     ESP_LOGV(TAG, "[0x%02x at %d] Device mutex created (Handle: %p)", dev->addr, dev->port, dev->mutex);
-#else
-    ESP_LOGV(TAG, "[0x%02x at %d] Mutex creation skipped (CONFIG_I2CDEV_NOLOCK=1)", dev->addr, dev->port);
-#endif
 
-    // Address bit length is not a locking concern: normalise it in both modes.
+    // Address bit length is not a locking concern: normalise it.
     // The device itself is registered on the bus (and therefore tracked for
     // cleanup) in i2c_setup_device(), where the handle is actually created.
     if (dev->addr_bit_len != I2C_ADDR_BIT_LEN_7
@@ -208,19 +212,14 @@ esp_err_t i2c_dev_create_mutex(i2c_dev_t *dev)
     return ESP_OK;
 }
 
-// Drops the per-device mutex. Bus-level cleanup does not depend on it, and
-// with CONFIG_I2CDEV_NOLOCK=1 no per-device mutex is ever created.
+// Drops the per-device mutex. Bus-level cleanup does not depend on it.
 static void delete_device_mutex(i2c_dev_t *dev)
 {
-#if !CONFIG_I2CDEV_NOLOCK
     if (dev->mutex)
     {
         vSemaphoreDelete(dev->mutex);
         dev->mutex = NULL;
     }
-#else
-    (void)dev;
-#endif
 }
 
 esp_err_t i2c_dev_delete_mutex(i2c_dev_t *dev)
@@ -303,7 +302,6 @@ esp_err_t i2c_dev_take_mutex(i2c_dev_t *dev)
     if (!dev)
         return ESP_ERR_INVALID_ARG;
 
-#if !CONFIG_I2CDEV_NOLOCK
     ESP_LOGV(TAG, "[0x%02x at %d] Attempting to take device mutex (Handle: %p)...", dev->addr, dev->port, dev->mutex);
     if (!dev->mutex)
     {
@@ -319,9 +317,6 @@ esp_err_t i2c_dev_take_mutex(i2c_dev_t *dev)
         return ESP_ERR_TIMEOUT;
     }
     ESP_LOGV(TAG, "[0x%02x at %d] Device mutex taken successfully.", dev->addr, dev->port);
-#else
-    ESP_LOGV(TAG, "[0x%02x at %d] Mutex take skipped (CONFIG_I2CDEV_NOLOCK=1)", dev->addr, dev->port);
-#endif
     return ESP_OK;
 }
 
@@ -330,7 +325,6 @@ esp_err_t i2c_dev_give_mutex(i2c_dev_t *dev)
     if (!dev)
         return ESP_ERR_INVALID_ARG;
 
-#if !CONFIG_I2CDEV_NOLOCK
     ESP_LOGV(TAG, "[0x%02x at %d] Giving device mutex (Handle: %p)...", dev->addr, dev->port, dev->mutex);
     if (!dev->mutex)
     {
@@ -345,9 +339,6 @@ esp_err_t i2c_dev_give_mutex(i2c_dev_t *dev)
         return ESP_FAIL;
     }
     ESP_LOGV(TAG, "[0x%02x at %d] Device mutex given successfully.", dev->addr, dev->port);
-#else
-    ESP_LOGV(TAG, "[0x%02x at %d] Mutex give skipped (CONFIG_I2CDEV_NOLOCK=1)", dev->addr, dev->port);
-#endif
     return ESP_OK;
 }
 
@@ -715,12 +706,15 @@ static esp_err_t i2c_do_operation_with_retry(i2c_dev_t *dev, esp_err_t (*i2c_fun
         // with tasks still using the handle and (b) leave a stale entry in the
         // per-port device list. Errors are reported to the caller instead.
 
-        retry++;
-        if (retry <= I2C_MAX_RETRIES)
+        // Exponential backoff between attempts: 20, 40 and 80 ms. The delay is
+        // derived from the number of attempts already made, before the counter
+        // grows, so the first wait is the base delay rather than twice of it.
+        if (retry < I2C_MAX_RETRIES)
         {
-            vTaskDelay(pdMS_TO_TICKS(I2C_RETRY_BASE_DELAY_MS * (1 << retry))); // Exponential backoff
+            vTaskDelay(pdMS_TO_TICKS(I2C_RETRY_BASE_DELAY_MS * (1 << retry)));
             ESP_LOGW(TAG, "[0x%02x at %d] Retrying operation...", dev->addr, dev->port);
         }
+        retry++;
     }
 
     ESP_LOGE(TAG, "[0x%02x at %d] I2C operation failed after %d retries. Last error: %d (%s)", dev->addr, dev->port, I2C_MAX_RETRIES + 1, res, esp_err_to_name(res));
@@ -744,21 +738,20 @@ static esp_err_t i2c_master_transmit_receive_wrapper(i2c_master_dev_handle_t han
     return i2c_master_transmit_receive(handle, write_buffer, write_size, read_buffer, read_size, timeout_ms);
 }
 
-esp_err_t i2c_dev_read(const i2c_dev_t *dev, const void *out_data, size_t out_size, void *in_data, size_t in_size)
+esp_err_t i2c_dev_read(i2c_dev_t *dev, const void *out_data, size_t out_size, void *in_data, size_t in_size)
 {
     if (!dev || !in_data || !in_size)
         return ESP_ERR_INVALID_ARG;
 
     ESP_LOGV(TAG, "[0x%02x at %d] i2c_dev_read called (out_size: %u, in_size: %u)", dev->addr, dev->port, out_size, in_size);
 
-    esp_err_t result = i2c_do_operation_with_retry((i2c_dev_t *)dev, // Cast to non-const for i2c_setup_device internal modifications
-                                                   out_data && out_size ? i2c_master_transmit_receive_wrapper : i2c_master_receive_wrapper, out_data, out_size, in_data, in_size);
+    esp_err_t result = i2c_do_operation_with_retry(dev, out_data && out_size ? i2c_master_transmit_receive_wrapper : i2c_master_receive_wrapper, out_data, out_size, in_data, in_size);
 
     ESP_LOGV(TAG, "[0x%02x at %d] i2c_dev_read result: %s (%d)", dev->addr, dev->port, esp_err_to_name(result), result);
     return result;
 }
 
-esp_err_t i2c_dev_write(const i2c_dev_t *dev, const void *out_reg, size_t out_reg_size, const void *out_data, size_t out_size)
+esp_err_t i2c_dev_write(i2c_dev_t *dev, const void *out_reg, size_t out_reg_size, const void *out_data, size_t out_size)
 {
     if (!dev)
         return ESP_ERR_INVALID_ARG;
@@ -786,7 +779,7 @@ esp_err_t i2c_dev_write(const i2c_dev_t *dev, const void *out_reg, size_t out_re
             uint8_t stack_buf[I2CDEV_MAX_STACK_ALLOC_SIZE];
             memcpy(stack_buf, out_reg, out_reg_size);
             memcpy(stack_buf + out_reg_size, out_data, out_size);
-            res = i2c_do_operation_with_retry((i2c_dev_t *)dev, i2c_master_transmit_wrapper, stack_buf, total_write_size, NULL, 0);
+            res = i2c_do_operation_with_retry(dev, i2c_master_transmit_wrapper, stack_buf, total_write_size, NULL, 0);
         }
         else
         {
@@ -798,17 +791,17 @@ esp_err_t i2c_dev_write(const i2c_dev_t *dev, const void *out_reg, size_t out_re
             }
             memcpy(heap_buf, out_reg, out_reg_size);
             memcpy(heap_buf + out_reg_size, out_data, out_size);
-            res = i2c_do_operation_with_retry((i2c_dev_t *)dev, i2c_master_transmit_wrapper, heap_buf, total_write_size, NULL, 0);
+            res = i2c_do_operation_with_retry(dev, i2c_master_transmit_wrapper, heap_buf, total_write_size, NULL, 0);
             free(heap_buf); // Free buffer regardless of operation result
         }
     }
     else if (out_reg && out_reg_size)
     {
-        res = i2c_do_operation_with_retry((i2c_dev_t *)dev, i2c_master_transmit_wrapper, out_reg, out_reg_size, NULL, 0);
+        res = i2c_do_operation_with_retry(dev, i2c_master_transmit_wrapper, out_reg, out_reg_size, NULL, 0);
     }
     else if (out_data && out_size)
     {
-        res = i2c_do_operation_with_retry((i2c_dev_t *)dev, i2c_master_transmit_wrapper, out_data, out_size, NULL, 0);
+        res = i2c_do_operation_with_retry(dev, i2c_master_transmit_wrapper, out_data, out_size, NULL, 0);
     }
     else
     {
@@ -819,7 +812,7 @@ esp_err_t i2c_dev_write(const i2c_dev_t *dev, const void *out_reg, size_t out_re
     return res;
 }
 
-esp_err_t i2c_dev_read_reg(const i2c_dev_t *dev, uint8_t reg, void *data, size_t size)
+esp_err_t i2c_dev_read_reg(i2c_dev_t *dev, uint8_t reg, void *data, size_t size)
 {
     // Same contract as the legacy driver: a read without a destination buffer
     // or without a size is a caller error, not a silent no-op.
@@ -830,7 +823,7 @@ esp_err_t i2c_dev_read_reg(const i2c_dev_t *dev, uint8_t reg, void *data, size_t
     return i2c_dev_read(dev, &reg, 1, data, size);
 }
 
-esp_err_t i2c_dev_write_reg(const i2c_dev_t *dev, uint8_t reg, const void *data, size_t size)
+esp_err_t i2c_dev_write_reg(i2c_dev_t *dev, uint8_t reg, const void *data, size_t size)
 {
     // Same contract as the legacy driver: writing a register without data is a
     // caller error. Use i2c_dev_write(dev, &reg, 1, NULL, 0) to write a bare
@@ -842,71 +835,67 @@ esp_err_t i2c_dev_write_reg(const i2c_dev_t *dev, uint8_t reg, const void *data,
     return i2c_dev_write(dev, &reg, 1, data, size);
 }
 
-esp_err_t i2c_dev_check_present(const i2c_dev_t *dev_const)
+esp_err_t i2c_dev_check_present(i2c_dev_t *dev)
 {
-    if (!dev_const)
+    if (!dev)
         return ESP_ERR_INVALID_ARG;
 
-    ESP_LOGV(TAG, "[0x%02x at %d] Probing device presence...", dev_const->addr, dev_const->port);
-
-    // Cast to non-const for i2c_setup_port (which may modify internal state)
-    i2c_dev_t *dev = (i2c_dev_t *)dev_const;
+    ESP_LOGV(TAG, "[0x%02x at %d] Probing device presence...", dev->addr, dev->port);
 
     // Ensure the I2C port is set up before probing
     esp_err_t setup_res = i2c_setup_port(dev);
     if (setup_res != ESP_OK)
     {
-        ESP_LOGE(TAG, "[0x%02x at %d] Failed to setup port for probe: %s", dev_const->addr, dev_const->port, esp_err_to_name(setup_res));
+        ESP_LOGE(TAG, "[0x%02x at %d] Failed to setup port for probe: %s", dev->addr, dev->port, esp_err_to_name(setup_res));
         return setup_res;
     }
 
-    // Now probe using the initialized bus
-    if (dev_const->port >= 0 && dev_const->port < I2C_NUM_MAX && i2c_ports[dev_const->port].lock)
+    // The port range is already validated in i2c_setup_port(), so the only way
+    // here is a port that was never initialized by i2cdev_init().
+    if (!(dev->port >= 0 && dev->port < I2C_NUM_MAX && i2c_ports[dev->port].lock))
     {
-        if (xSemaphoreTake(i2c_ports[dev_const->port].lock, pdMS_TO_TICKS(CONFIG_I2CDEV_TIMEOUT)) == pdTRUE)
-        {
-            if (i2c_ports[dev_const->port].installed && i2c_ports[dev_const->port].bus_handle)
-            {
-                // Use ESP-IDF's built-in probe function - completely non-intrusive
-                esp_err_t probe_res = i2c_master_probe(i2c_ports[dev_const->port].bus_handle, dev_const->addr, CONFIG_I2CDEV_TIMEOUT);
-                xSemaphoreGive(i2c_ports[dev_const->port].lock);
-
-                if (probe_res == ESP_OK)
-                {
-                    ESP_LOGV(TAG, "[0x%02x at %d] Device probe successful - device present", dev_const->addr, dev_const->port);
-                    return ESP_OK;
-                }
-                else
-                {
-                    ESP_LOGV(TAG, "[0x%02x at %d] Device probe failed: %s", dev_const->addr, dev_const->port, esp_err_to_name(probe_res));
-                    return probe_res;
-                }
-            }
-            else
-            {
-                xSemaphoreGive(i2c_ports[dev_const->port].lock);
-                ESP_LOGW(TAG, "[0x%02x at %d] Cannot probe - bus not ready on port %d", dev_const->addr, dev_const->port, dev_const->port);
-                return ESP_ERR_INVALID_STATE;
-            }
-        }
-        else
-        {
-            ESP_LOGE(TAG, "[0x%02x at %d] Could not take port mutex for probe", dev_const->addr, dev_const->port);
-            return ESP_ERR_TIMEOUT;
-        }
-    }
-    else
-    {
-        // The port range is already validated in i2c_setup_port(), so the only
-        // way here is a port that was never initialized by i2cdev_init().
-        ESP_LOGE(TAG, "[0x%02x at %d] Port is not initialized, call i2cdev_init() first", dev_const->addr, dev_const->port);
+        ESP_LOGE(TAG, "[0x%02x at %d] Port is not initialized, call i2cdev_init() first", dev->addr, dev->port);
         return ESP_ERR_INVALID_STATE;
     }
+
+    // Take the bus handle and release the port mutex before probing. The probe
+    // is an ordinary bus transaction: it is serialised by the bus lock of the
+    // I2C driver, not by i2cdev's port mutex, and that mutex only protects the
+    // port state. Holding it for the whole probe would block every other device
+    // on the port until the probe gives up.
+    i2c_master_bus_handle_t bus = NULL;
+    if (xSemaphoreTake(i2c_ports[dev->port].lock, pdMS_TO_TICKS(CONFIG_I2CDEV_TIMEOUT)) != pdTRUE)
+    {
+        ESP_LOGE(TAG, "[0x%02x at %d] Could not take port mutex for probe", dev->addr, dev->port);
+        return ESP_ERR_TIMEOUT;
+    }
+
+    if (i2c_ports[dev->port].installed)
+        bus = i2c_ports[dev->port].bus_handle;
+
+    xSemaphoreGive(i2c_ports[dev->port].lock);
+
+    if (!bus)
+    {
+        ESP_LOGW(TAG, "[0x%02x at %d] Cannot probe - bus not ready on port %d", dev->addr, dev->port, dev->port);
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    // Use ESP-IDF's built-in probe function - completely non-intrusive
+    esp_err_t probe_res = i2c_master_probe(bus, dev->addr, CONFIG_I2CDEV_TIMEOUT);
+    if (probe_res == ESP_OK)
+    {
+        ESP_LOGV(TAG, "[0x%02x at %d] Device probe successful - device present", dev->addr, dev->port);
+        return ESP_OK;
+    }
+
+    ESP_LOGV(TAG, "[0x%02x at %d] Device probe failed: %s", dev->addr, dev->port, esp_err_to_name(probe_res));
+    return probe_res;
 }
 
 // Compatibility wrapper for legacy code that still calls i2c_dev_probe
 // The new driver implementation uses i2c_master_probe which doesn't need operation_type
-esp_err_t i2c_dev_probe(const i2c_dev_t *dev, i2c_dev_type_t operation_type)
+esp_err_t i2c_dev_probe(i2c_dev_t *dev, i2c_dev_type_t operation_type)
 {
     if (!dev)
         return ESP_ERR_INVALID_ARG;

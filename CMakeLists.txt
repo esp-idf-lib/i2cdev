@@ -3,7 +3,7 @@ include(eil_check_idf_features)
 eil_check_idf_has_esp_drivers()
 
 # List of common ESP-IDF components required by this component
-set(REQUIRED_COMPONENTS log freertos esp_idf_lib_helpers)
+set(REQUIRED_COMPONENTS log freertos)
 
 # Add version-specific required components.
 #

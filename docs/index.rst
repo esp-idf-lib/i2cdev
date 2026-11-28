@@ -50,6 +50,31 @@ port and honours ``timeout_ticks``, while the new one keeps a dynamic device
 list and ignores that field. ``CONFIG_I2CDEV_AUTO_ENABLE_PULLUPS`` affects the
 new implementation only.
 
+Two more differences matter when a port is shared:
+
+.. list-table::
+   :header-rows: 1
+
+   * - Difference
+     - ``i2c_master`` based
+     - ``i2cdev_legacy.c``
+   * - Second device on a port with other pins
+     - ``ESP_ERR_INVALID_STATE``
+     - the port is reconfigured for the new pins, which moves the wiring for
+       every device already on it
+   * - ``cfg.master.clk_speed``
+     - set per device
+     - fixed when the driver is installed: the port runs at the speed of the
+       device that installed it, the values of the other devices are ignored
+       and only logged at debug level
+
+``CONFIG_I2CDEV_NOLOCK`` is a legacy-only option. There it removes every
+mutex - the per-device one and the per-port one - and turns the locking macros
+into no-ops that do not touch a semaphore at all, so the devices can be read
+from interrupt context. The ``i2c_master`` based implementation always has its
+per-device and per-port mutexes, and a build that selects it with
+``CONFIG_I2CDEV_NOLOCK=y`` stops with ``#error``.
+
 Quick start
 -----------
 
@@ -138,25 +163,83 @@ under it.
    * - ``I2C_DEV_CHECK_LOGE(dev, call, msg, ...)``
      - Same, and logs the failure through ``TAG``
 
-``CONFIG_I2CDEV_NOLOCK`` turns the per-device mutex off: the macros become
-no-ops and serialisation becomes the caller's job. Bus management, device
-handles and teardown still happen, so devices are removed and buses released as
-usual. Enable it only when the caller already serialises the device or when it
-must be accessed from an interrupt.
+``CONFIG_I2CDEV_NOLOCK`` is a legacy-only option: it removes every mutex there,
+device and port alike, the macros become no-ops that never touch a semaphore,
+and serialisation becomes the caller's job - that is what makes interrupt
+context access possible. Bus management, device tracking and the teardown in
+``i2cdev_done()`` still happen. The ``i2c_master`` based implementation cannot
+be built with the option enabled: it always has its mutexes, so the build stops
+with ``#error``.
 
-Sharing the bus with native components
---------------------------------------
+Sharing the bus with other components
+-------------------------------------
+
+**Most projects need nothing from this section.** Components that use i2cdev
+already share the bus between themselves: i2cdev keeps one bus per port, creates it
+on the first operation, and every ``i2c_dev_t`` with the same ``port`` and pins
+works on that bus without any extra call. Three esp-idf-lib sensors on one pair of
+pins is the normal case and takes no code at all: create the mutex of each device,
+use each under its own mutex, and that is it. A device described with different
+pins for a port whose bus already exists is rejected with
+``ESP_ERR_INVALID_STATE`` - i2cdev never moves a live bus silently.
+
+The handle below is for the other kind of component: one that does not use i2cdev,
+talks to the I2C master driver by itself, and therefore would create a second bus
+on the same pins (which fails) unless it is given the existing one.
+
+Many ESP-IDF components do not know anything about i2cdev: they are built on the
+I2C master driver directly and take an ``i2c_master_bus_handle_t`` to create their
+own devices on it. ``esp_lcd`` panels are the usual example, and so are sensors
+ported from other projects. Such a component cannot guess the bus that i2cdev
+created, so the handle has to be handed to it:
 
 .. code-block:: c
 
-    void *bus_handle;
-    ESP_ERROR_CHECK(i2cdev_get_shared_handle(0, &bus_handle));
-    // hand bus_handle to esp_lcd or any other component that accepts a bus
+    i2cdev_init();
 
-The handle belongs to i2cdev and must not be deleted: ``i2cdev_done()``
-releases it. The bus lock of the ESP-IDF driver keeps the transactions apart.
-Devices that the other component adds to the bus are unknown to i2cdev, so
-removing them is the caller's job before ``i2cdev_done()`` is called.
+    i2c_dev_t sensor = { .port = I2C_NUM_0, .addr = 0x48, .cfg = { /* pins, speed */ } };
+    i2c_dev_create_mutex(&sensor);
+
+    /* The bus is created lazily, by the first operation on the port, so an
+     * operation has to happen before the handle can be asked for. Whether the
+     * device answers does not matter here. */
+    (void)i2c_dev_check_present(&sensor);
+
+    i2c_master_bus_handle_t bus;
+    ESP_ERROR_CHECK(i2cdev_get_shared_handle(I2C_NUM_0, (void **)&bus));
+
+    /* The other component joins the bus: */
+    esp_lcd_new_panel_io_i2c(bus, &io_config, &io_handle);
+
+What is shared and what is not:
+
+* the **bus lock** of the ESP-IDF driver is taken around every transfer, so
+  transactions of i2cdev devices and of the other component never overlap on the
+  wire;
+* **per-device access** stays the caller's job: an ``i2c_dev_t`` must be used
+  under ``I2C_DEV_TAKE_MUTEX()``/``I2C_DEV_GIVE_MUTEX()``, and the other component
+  serializes access to its own device handle.
+
+The handle belongs to i2cdev: do not call ``i2c_del_master_bus()`` on it. Devices
+added by the other component are unknown to i2cdev, so the cleanup order is:
+
+.. code-block:: c
+
+    esp_lcd_panel_io_del(io_handle);   /* the external device leaves the bus */
+    i2c_dev_delete_mutex(&sensor);     /* the i2cdev device leaves the bus */
+    i2cdev_done();                     /* now the bus is deleted */
+
+**This requires the new driver.** The legacy ``driver/i2c.h`` driver owns the port
+through ``i2c_driver_install()`` and has no bus handle to share, so
+``i2cdev_get_shared_handle()`` returns ``ESP_ERR_NOT_SUPPORTED`` there, and the
+legacy and the new driver cannot coexist on one port. A project that has to share
+the bus must use ESP-IDF 5.3 or newer without
+``CONFIG_I2CDEV_USE_LEGACY_DRIVER``.
+
+A complete, runnable version of the snippet above is in
+``examples/shared_bus``: i2cdev probes its device, a ten-line stand-in for a
+third-party component adds its own device to the same bus, and the loop uses
+both.
 
 Configuration
 -------------
@@ -188,7 +271,7 @@ Configuration
      - Timeout of a mutex wait and of a transaction, milliseconds
    * - ``CONFIG_I2CDEV_NOLOCK``
      - ``n``
-     - Disable the per-device mutex
+     - Remove all mutexes (legacy driver only)
 
 ``CONFIG_I2CDEV_AUTO_ENABLE_PULLUPS`` is a convenience for boards without
 external resistors: when it is enabled and neither ``sda_pullup_en`` nor
@@ -200,6 +283,11 @@ Examples
 --------
 
 ``examples/default`` scans the buses and lists the addresses that answer.
+
+``examples/shared_bus`` shows how to give the bus handle to a component that talks
+to the bus by itself: i2cdev probes its own device, a stand-in for a third-party
+component joins the same bus through ``i2cdev_get_shared_handle()``, and both are
+used in one loop.
 
 API reference
 -------------

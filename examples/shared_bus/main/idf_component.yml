@@ -1,0 +1,7 @@
+---
+version: 1.0.0
+description: shared bus example
+dependencies:
+  esp-idf-lib/i2cdev:
+    version: "*"
+    override_path: "../../../"

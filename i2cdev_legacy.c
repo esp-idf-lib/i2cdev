@@ -30,7 +30,6 @@
  * Updated 2025 by quinkq to use newer ESP-IDF I2C master driver API
  * MIT Licensed as described in the file LICENSE
  */
-#include "esp_idf_lib_helpers.h" // For HELPER_TARGET_IS_ESP32 etc.
 #include "i2cdev.h"              // Common header
 #include <driver/i2c.h>          // Legacy I2C driver
 #include <esp_log.h>
@@ -38,9 +37,7 @@
 #include <freertos/task.h>
 #include <inttypes.h>
 #include <sdkconfig.h>
-#if !HELPER_TARGET_IS_ESP8266
 #include <soc/clk_tree_defs.h> // For APB_CLK_FREQ
-#endif
 #include <string.h>
 
 static const char *TAG = "i2cdev_legacy";
@@ -50,7 +47,9 @@ typedef struct
     SemaphoreHandle_t lock;
     i2c_config_t config; // Use legacy config struct
     bool installed;
-    uint32_t ref_count;
+#if CONFIG_I2CDEV_NOLOCK
+    bool initialized; // Without mutexes this is the only record of i2cdev_init()
+#endif
     i2c_dev_t *devices[CONFIG_I2CDEV_MAX_DEVICES_PER_PORT]; // Track devices registered on this port
 } i2c_port_state_t;
 
@@ -87,6 +86,49 @@ static i2c_port_state_t states[I2C_NUM_MAX] = { 0 };
 #endif
 
 /**
+ * @brief Check that the descriptor can be used for an I/O operation
+ *
+ * The port mutex macros dereference states[dev->port], so the port number and
+ * the subsystem state have to be validated before they run: a negative port
+ * would read outside the array, and an uninitialised one would pass a NULL
+ * mutex to xSemaphoreTake() and panic.
+ *
+ * @param dev Device descriptor
+ * @return ESP_OK, ESP_ERR_INVALID_ARG for a bad port, or ESP_ERR_INVALID_STATE
+ *         when i2cdev_init() was not called
+ */
+static esp_err_t validate_device(const i2c_dev_t *dev)
+{
+    if (!dev)
+        return ESP_ERR_INVALID_ARG;
+
+    if (dev->port < 0 || dev->port >= I2C_NUM_MAX)
+    {
+        ESP_LOGE(TAG, "Invalid I2C port number: %d", dev->port);
+        return ESP_ERR_INVALID_ARG;
+    }
+
+#if !CONFIG_I2CDEV_NOLOCK
+    if (!states[dev->port].lock)
+    {
+        ESP_LOGE(TAG, "[Port %d] I2C subsystem not initialized - call i2cdev_init() first", dev->port);
+        return ESP_ERR_INVALID_STATE;
+    }
+#else
+    // No mutexes exist to tell an initialised port from an unused one, so the
+    // state is recorded explicitly; otherwise i2cdev_done() would have no
+    // effect at all.
+    if (!states[dev->port].initialized)
+    {
+        ESP_LOGE(TAG, "[Port %d] I2C subsystem not initialized - call i2cdev_init() first", dev->port);
+        return ESP_ERR_INVALID_STATE;
+    }
+#endif
+
+    return ESP_OK;
+}
+
+/**
  * @brief Register an I2C device for tracking and resource management
  *
  * This function adds a device to the port's tracking array, which helps with:
@@ -101,12 +143,14 @@ static i2c_port_state_t states[I2C_NUM_MAX] = { 0 };
  */
 static esp_err_t register_device(i2c_dev_t *dev)
 {
-    if (!dev || dev->port >= I2C_NUM_MAX)
+    if (!dev || dev->port < 0 || dev->port >= I2C_NUM_MAX)
         return ESP_ERR_INVALID_ARG;
-    if (!states[dev->port].lock)
-        return ESP_ERR_INVALID_STATE;
 
     esp_err_t ret = ESP_ERR_NO_MEM;
+
+#if !CONFIG_I2CDEV_NOLOCK
+    if (!states[dev->port].lock)
+        return ESP_ERR_INVALID_STATE;
 
     // Take the mutex directly instead of using the macro
     if (xSemaphoreTake(states[dev->port].lock, pdMS_TO_TICKS(CONFIG_I2CDEV_TIMEOUT)) != pdTRUE)
@@ -114,6 +158,7 @@ static esp_err_t register_device(i2c_dev_t *dev)
         ESP_LOGE(TAG, "[0x%02x at %d] Could not take port mutex for registration", dev->addr, dev->port);
         return ESP_ERR_TIMEOUT;
     }
+#endif
 
     // Search for an empty slot in the device tracking array
     for (int i = 0; i < CONFIG_I2CDEV_MAX_DEVICES_PER_PORT; i++)
@@ -134,6 +179,7 @@ static esp_err_t register_device(i2c_dev_t *dev)
         ESP_LOGW(TAG, "[0x%02x at %d] No free slots to register device", dev->addr, dev->port);
     }
 
+#if !CONFIG_I2CDEV_NOLOCK
     // Release the mutex
     if (!xSemaphoreGive(states[dev->port].lock))
     {
@@ -141,86 +187,83 @@ static esp_err_t register_device(i2c_dev_t *dev)
         // If can't give the mutex, that's a serious error that overrides the registration result
         return ESP_FAIL;
     }
+#endif
 
     return ret;
 }
 
 /**
- * @brief Deregister a device and update reference counting
+ * @brief Remove a device from the port's tracking array
  *
- * This function:
- * 1. Removes the device from the port's tracking array
- * 2. Decrements the port's reference count
- * 3. Cleans up the I2C driver if this was the last device on the port
- *
- * This is called during device cleanup to ensure proper resource management.
+ * The driver itself stays installed: as in the i2c_master implementation, the
+ * port belongs to the library from the first operation until i2cdev_done(),
+ * so creating and deleting descriptors does not tear the bus down under the
+ * other devices.
  *
  * @param dev Device descriptor to deregister
  */
 static void deregister_device(i2c_dev_t *dev)
 {
-    if (!dev || dev->port >= I2C_NUM_MAX)
+    if (!dev || dev->port < 0 || dev->port >= I2C_NUM_MAX)
         return;
 
+#if !CONFIG_I2CDEV_NOLOCK
     // Don't use macros that return values since this is a void function
-    if (states[dev->port].lock)
+    if (!states[dev->port].lock)
+        return;
+
+    if (xSemaphoreTake(states[dev->port].lock, pdMS_TO_TICKS(CONFIG_I2CDEV_TIMEOUT)) != pdTRUE)
     {
-        if (xSemaphoreTake(states[dev->port].lock, pdMS_TO_TICKS(CONFIG_I2CDEV_TIMEOUT)) != pdTRUE)
-        {
-            ESP_LOGE(TAG, "[0x%02x at %d] Could not take port mutex for deregistration", dev->addr, dev->port);
-            return; // Cannot proceed without lock
-        }
+        ESP_LOGE(TAG, "[0x%02x at %d] Could not take port mutex for deregistration", dev->addr, dev->port);
+        return; // Cannot proceed without lock
+    }
+#endif
 
-        // Find the device in the tracking array
-        for (int i = 0; i < CONFIG_I2CDEV_MAX_DEVICES_PER_PORT; i++)
+    // Find the device in the tracking array
+    for (int i = 0; i < CONFIG_I2CDEV_MAX_DEVICES_PER_PORT; i++)
+    {
+        if (states[dev->port].devices[i] == dev)
         {
-            if (states[dev->port].devices[i] == dev)
-            {
-                // Clear this slot
-                states[dev->port].devices[i] = NULL;
-                ESP_LOGV(TAG, "[0x%02x at %d] Deregistered device from slot %d", dev->addr, dev->port, i);
-                break;
-            }
-        }
-
-        // Manage reference counting for this port
-        if (states[dev->port].ref_count > 0)
-        {
-            states[dev->port].ref_count--;
-            ESP_LOGD(TAG, "[Port %d] Decremented ref_count to %" PRIu32, dev->port, states[dev->port].ref_count);
-
-            // If this was the last device using this port, clean up the driver
-            if (states[dev->port].ref_count == 0 && states[dev->port].installed)
-            {
-                ESP_LOGI(TAG, "[Port %d] Last device removed, uninstalling driver", dev->port);
-                i2c_driver_delete(dev->port);
-                states[dev->port].installed = false;
-            }
-        }
-
-        // Release the mutex
-        if (!xSemaphoreGive(states[dev->port].lock))
-        {
-            ESP_LOGE(TAG, "[Port %d] Could not give port mutex after deregistration", dev->port);
-            // Can't do much about this error except log it
+            // Clear this slot
+            states[dev->port].devices[i] = NULL;
+            ESP_LOGV(TAG, "[0x%02x at %d] Deregistered device from slot %d", dev->addr, dev->port, i);
+            break;
         }
     }
+
+#if !CONFIG_I2CDEV_NOLOCK
+
+    // Release the mutex
+    if (!xSemaphoreGive(states[dev->port].lock))
+    {
+        ESP_LOGE(TAG, "[Port %d] Could not give port mutex after deregistration", dev->port);
+        // Can't do much about this error except log it
+    }
+#endif
 }
 
 esp_err_t i2cdev_init()
 {
-    memset(states, 0, sizeof(states));
-
+    // As in the i2c_master implementation, the subsystem state is derived from
+    // states[]: a port that owns a mutex is usable. Calling i2cdev_init() again
+    // only creates the missing mutexes, so init -> done -> init works and a
+    // failed init can be retried without losing the ports already configured.
 #if !CONFIG_I2CDEV_NOLOCK
     for (int i = 0; i < I2C_NUM_MAX; i++)
     {
-        states[i].lock = xSemaphoreCreateMutex();
         if (!states[i].lock)
         {
-            ESP_LOGE(TAG, "Could not create port mutex %d", i);
-            return ESP_FAIL;
+            states[i].lock = xSemaphoreCreateMutex();
+            if (!states[i].lock)
+            {
+                ESP_LOGE(TAG, "Could not create port mutex %d", i);
+                return ESP_ERR_NO_MEM;
+            }
         }
     }
+#else
+    for (int i = 0; i < I2C_NUM_MAX; i++)
+        states[i].initialized = true;
 #endif
 
     return ESP_OK;
@@ -231,8 +274,12 @@ esp_err_t i2cdev_done()
     ESP_LOGV(TAG, "Cleaning up I2C subsystem (legacy)...");
     for (int i = 0; i < I2C_NUM_MAX; i++)
     {
+#if !CONFIG_I2CDEV_NOLOCK
+        // Without mutexes every port looks uninitialised, but the driver may
+        // still be installed there and has to be removed.
         if (!states[i].lock)
             continue;
+#endif
 
         if (states[i].installed)
         {
@@ -251,12 +298,13 @@ esp_err_t i2cdev_done()
 
             i2c_driver_delete(i);
             states[i].installed = false;
-            states[i].ref_count = 0;
 
             SEMAPHORE_GIVE(i);
         }
 #if !CONFIG_I2CDEV_NOLOCK
         vSemaphoreDelete(states[i].lock);
+#else
+        states[i].initialized = false;
 #endif
         states[i].lock = NULL;
     }
@@ -271,19 +319,21 @@ esp_err_t i2cdev_get_shared_handle(i2c_port_t port, void **bus_handle)
 
 esp_err_t i2c_dev_create_mutex(i2c_dev_t *dev)
 {
-#if !CONFIG_I2CDEV_NOLOCK
     if (!dev)
         return ESP_ERR_INVALID_ARG;
 
-    ESP_LOGV(TAG, "[0x%02x at %d] Creating device mutex", dev->addr, dev->port);
-
-    // Initialize device pins to -1 to ensure consistent pattern with new driver
+    // Initialize device pins to -1 to ensure consistent pattern with new driver.
+    // This must run in both locking modes, otherwise a descriptor with zero
+    // pins looks like a request for the default pins in the no-lock build.
     if (dev->sda_pin == 0 && dev->scl_pin == 0)
     {
         dev->sda_pin = -1;
         dev->scl_pin = -1;
         ESP_LOGD(TAG, "[0x%02x at %d] Initialized pins to -1", dev->addr, dev->port);
     }
+
+#if !CONFIG_I2CDEV_NOLOCK
+    ESP_LOGV(TAG, "[0x%02x at %d] Creating device mutex", dev->addr, dev->port);
 
     if (dev->mutex)
     {
@@ -295,32 +345,36 @@ esp_err_t i2c_dev_create_mutex(i2c_dev_t *dev)
     if (!dev->mutex)
     {
         ESP_LOGE(TAG, "[0x%02x at %d] Could not create device mutex", dev->addr, dev->port);
-        return ESP_FAIL;
+        return ESP_ERR_NO_MEM;
     }
 
-    // Register device for tracking
+#endif
+
+    // Register device for tracking. This runs in both locking modes, as the
+    // tracking array is used by i2cdev_done() to report devices still alive at
+    // shutdown.
     esp_err_t reg_res = register_device(dev);
     if (reg_res != ESP_OK)
     {
         ESP_LOGW(TAG, "[0x%02x at %d] Could not register device: %s", dev->addr, dev->port, esp_err_to_name(reg_res));
         // Continue anyway since this is not critical
     }
-#endif
 
     return ESP_OK;
 }
 
 esp_err_t i2c_dev_delete_mutex(i2c_dev_t *dev)
 {
-#if !CONFIG_I2CDEV_NOLOCK
     if (!dev)
         return ESP_ERR_INVALID_ARG;
 
     ESP_LOGV(TAG, "[0x%02x at %d] Deleting device mutex and cleaning up", dev->addr, dev->port);
 
-    // Deregister and update ref counts
+    // The descriptor is dropped from the tracking array in both locking modes:
+    // disabling device mutexes must not disable cleanup.
     deregister_device(dev);
 
+#if !CONFIG_I2CDEV_NOLOCK
     // Delete mutex if exists
     if (dev->mutex)
     {
@@ -383,14 +437,12 @@ esp_err_t i2c_dev_give_mutex(i2c_dev_t *dev)
 
 inline static bool cfg_equal(const i2c_config_t *a, const i2c_config_t *b)
 {
-    bool clock_equal;
-#ifdef CONFIG_IDF_TARGET_ESP8266
-    clock_equal = (a->clk_stretch_tick == b->clk_stretch_tick);
-#else
-    clock_equal = (a->master.clk_speed == b->master.clk_speed);
-#endif
-
-    return a->mode == b->mode && a->scl_io_num == b->scl_io_num && a->sda_io_num == b->sda_io_num && a->scl_pullup_en == b->scl_pullup_en && a->sda_pullup_en == b->sda_pullup_en && clock_equal;
+    // The clock speed is deliberately not compared: the legacy driver sets one
+    // speed per port when it is installed, and reinstalling it because another
+    // device asked for a different clk_speed would break the transfers of every
+    // device already using the port. The port keeps the speed of the device
+    // that installed it.
+    return a->mode == b->mode && a->scl_io_num == b->scl_io_num && a->sda_io_num == b->sda_io_num && a->scl_pullup_en == b->scl_pullup_en && a->sda_pullup_en == b->sda_pullup_en;
     // Note: Ignoring clk_flags for comparison as it might not be consistently set by users
 }
 
@@ -401,8 +453,7 @@ inline static bool cfg_equal(const i2c_config_t *a, const i2c_config_t *b)
  * 1. Determining which pins to use (from device or config)
  * 2. Validating pin configuration
  * 3. Installing/configuring the I2C driver if not already done
- * 4. Managing reference counting for the port
- * 5. Setting up clock stretching timeout
+ * 4. Setting up clock stretching timeout
  *
  * This is a critical function that must succeed before any I2C operations
  * can be performed with a device.
@@ -418,7 +469,7 @@ static esp_err_t i2c_setup_port(i2c_dev_t *dev)
         return ESP_ERR_INVALID_ARG;
     }
 
-    if (dev->port >= I2C_NUM_MAX)
+    if (dev->port < 0 || dev->port >= I2C_NUM_MAX)
     {
         ESP_LOGE(TAG, "Invalid I2C port number: %d", dev->port);
         return ESP_ERR_INVALID_ARG;
@@ -471,16 +522,8 @@ static esp_err_t i2c_setup_port(i2c_dev_t *dev)
                                 .scl_pullup_en = dev->cfg.scl_pullup_en ? GPIO_PULLUP_ENABLE : GPIO_PULLUP_DISABLE
                               };
 
-#ifdef CONFIG_IDF_TARGET_ESP8266
-    // ESP8266 uses clk_stretch_tick instead of master.clk_speed
-    // Clock speed will be handled during driver installation
-    uint32_t desired_speed = dev->cfg.master.clk_speed > 0 ? dev->cfg.master.clk_speed : 400000;
-    ESP_LOGD(TAG, "Final I2C config for port %d: SDA=%d, SCL=%d, speed=%lu (ESP8266)", dev->port, legacy_cfg.sda_io_num, legacy_cfg.scl_io_num, (unsigned long)desired_speed);
-#else
-    // ESP32 family uses master.clk_speed
     legacy_cfg.master.clk_speed = dev->cfg.master.clk_speed > 0 ? dev->cfg.master.clk_speed : 400000;
     ESP_LOGD(TAG, "Final I2C config for port %d: SDA=%d, SCL=%d, speed=%lu", dev->port, legacy_cfg.sda_io_num, legacy_cfg.scl_io_num, (unsigned long)legacy_cfg.master.clk_speed);
-#endif
 
 #ifdef CONFIG_IDF_TARGET_ESP32
     legacy_cfg.clk_flags = 0;
@@ -498,13 +541,11 @@ static esp_err_t i2c_setup_port(i2c_dev_t *dev)
             ESP_LOGD(TAG, "Uninstalling previous I2C driver configuration for port %d", dev->port);
             i2c_driver_delete(dev->port);
             states[dev->port].installed = false;
-            states[dev->port].ref_count = 0;
         }
 
         vTaskDelay(1);
 
-// Target-specific driver installation/configuration sequence
-#if HELPER_TARGET_IS_ESP32
+// The order of the two calls changed in ESP-IDF 5.1
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 0)
         ESP_LOGD(TAG, "Using IDF >= 5.1.0 driver install order for ESP32 family");
         err = i2c_driver_install(dev->port, legacy_cfg.mode, 0, 0, 0);
@@ -513,29 +554,12 @@ static esp_err_t i2c_setup_port(i2c_dev_t *dev)
             err = i2c_param_config(dev->port, &legacy_cfg);
         }
 #else
-        ESP_LOGD(TAG, "Using IDF < 5.1.0 driver install order for ESP32 family");
+        ESP_LOGD(TAG, "Using IDF < 5.1.0 driver install order");
         err = i2c_param_config(dev->port, &legacy_cfg);
         if (err == ESP_OK)
         {
             err = i2c_driver_install(dev->port, legacy_cfg.mode, 0, 0, 0);
         }
-#endif
-#elif HELPER_TARGET_IS_ESP8266
-        ESP_LOGD(TAG, "Using ESP8266 specific driver installation");
-        legacy_cfg.clk_stretch_tick = dev->timeout_ticks ? dev->timeout_ticks : I2CDEV_MAX_STRETCH_TIME;
-        err = i2c_driver_install(dev->port, legacy_cfg.mode);
-        if (err == ESP_OK)
-        {
-            err = i2c_param_config(dev->port, &legacy_cfg);
-        }
-        // ESP8266 note: Clock speed is not directly configurable through i2c_config_t
-        // The desired speed was: %lu Hz", desired_speed
-#else
-        // If legacy mode is off, and target detection fails, this avoids a compile error.
-        // The legacy driver just won't support any target in this case.
-        ESP_LOGW(TAG, "i2cdev_legacy.c: No specific target (ESP32/ESP32-S2/ESP32-S3/ESP32-C3/ESP32-C6/ESP8266) detected "
-                      "for driver installation. Legacy driver might be inactive or misconfigured.");
-        err = ESP_ERR_NOT_SUPPORTED; // Indicate that setup can't proceed.
 #endif
 
         if (err != ESP_OK)
@@ -547,24 +571,24 @@ static esp_err_t i2c_setup_port(i2c_dev_t *dev)
 
         memcpy(&states[dev->port].config, &legacy_cfg, sizeof(i2c_config_t));
         states[dev->port].installed = true;
-        states[dev->port].ref_count++;
 
         dev->sda_pin = legacy_cfg.sda_io_num;
         dev->scl_pin = legacy_cfg.scl_io_num;
 
-        ESP_LOGD(TAG, "I2C driver successfully installed/reconfigured on port %d, ref_count=%" PRIu32, dev->port, states[dev->port].ref_count);
+        ESP_LOGD(TAG, "I2C driver successfully installed/reconfigured on port %d", dev->port);
     }
     else
     {
-        states[dev->port].ref_count++;
-        ESP_LOGV(TAG, "I2C driver already installed on port %d with matching config, ref_count=%" PRIu32, dev->port, states[dev->port].ref_count);
+        ESP_LOGV(TAG, "I2C driver already installed on port %d with matching config", dev->port);
+        if (dev->cfg.master.clk_speed && dev->cfg.master.clk_speed != states[dev->port].config.master.clk_speed)
+            ESP_LOGD(TAG, "[0x%02x at %d] Port runs at %" PRIu32 " Hz, the device asks for %" PRIu32 " Hz; the legacy driver sets one speed per port",
+                     dev->addr, dev->port, states[dev->port].config.master.clk_speed, dev->cfg.master.clk_speed);
 
         dev->sda_pin = states[dev->port].config.sda_io_num;
         dev->scl_pin = states[dev->port].config.scl_io_num;
     }
 
-// Part 2: Timeout Configuration (ESP32 family specific hardware timeout)
-#if HELPER_TARGET_IS_ESP32
+    // Part 2: hardware timeout of the legacy driver
     int current_timeout_hw;
     err = i2c_get_timeout(dev->port, &current_timeout_hw);
     if (err != ESP_OK)
@@ -584,19 +608,19 @@ static esp_err_t i2c_setup_port(i2c_dev_t *dev)
         }
         ESP_LOGD(TAG, "HW Timeout: ticks = %" PRIu32 " (%" PRIu32 " usec) on port %d", timeout_ticks_val, timeout_ticks_val / 80, dev->port);
     }
-#endif
 
     return ESP_OK;
 }
 
-esp_err_t i2c_dev_probe(const i2c_dev_t *dev, i2c_dev_type_t operation_type)
+esp_err_t i2c_dev_probe(i2c_dev_t *dev, i2c_dev_type_t operation_type)
 {
-    if (!dev)
-        return ESP_ERR_INVALID_ARG;
+    esp_err_t v = validate_device(dev);
+    if (v != ESP_OK)
+        return v;
 
     SEMAPHORE_TAKE(dev->port);
 
-    esp_err_t res = i2c_setup_port((i2c_dev_t *)dev);
+    esp_err_t res = i2c_setup_port(dev);
     if (res == ESP_OK)
     {
         i2c_cmd_handle_t cmd = i2c_cmd_link_create();
@@ -617,15 +641,19 @@ esp_err_t i2c_dev_probe(const i2c_dev_t *dev, i2c_dev_type_t operation_type)
     return res;
 }
 
-esp_err_t i2c_dev_read(const i2c_dev_t *dev, const void *out_data, size_t out_size, void *in_data, size_t in_size)
+esp_err_t i2c_dev_read(i2c_dev_t *dev, const void *out_data, size_t out_size, void *in_data, size_t in_size)
 {
-    if (!dev || !in_data || !in_size)
+    if (!in_data || !in_size)
         return ESP_ERR_INVALID_ARG;
+
+    esp_err_t v = validate_device(dev);
+    if (v != ESP_OK)
+        return v;
 
     SEMAPHORE_TAKE(dev->port);
 
     // Use a local status variable to track errors
-    esp_err_t err = i2c_setup_port((i2c_dev_t *)dev);
+    esp_err_t err = i2c_setup_port(dev);
     if (err == ESP_OK)
     {
         // Only create a command handle if setup was successful
@@ -662,17 +690,19 @@ esp_err_t i2c_dev_read(const i2c_dev_t *dev, const void *out_data, size_t out_si
     return err;
 }
 
-esp_err_t i2c_dev_write(const i2c_dev_t *dev, const void *out_reg, size_t out_reg_size, const void *out_data, size_t out_size)
+esp_err_t i2c_dev_write(i2c_dev_t *dev, const void *out_reg, size_t out_reg_size, const void *out_data, size_t out_size)
 {
-    if (!dev)
-        return ESP_ERR_INVALID_ARG;
     if ((!out_reg || !out_reg_size) && (!out_data || !out_size))
         return ESP_ERR_INVALID_ARG;
+
+    esp_err_t v = validate_device(dev);
+    if (v != ESP_OK)
+        return v;
 
     SEMAPHORE_TAKE(dev->port);
 
     // Use a local status variable to track errors
-    esp_err_t err = i2c_setup_port((i2c_dev_t *)dev);
+    esp_err_t err = i2c_setup_port(dev);
     if (err == ESP_OK)
     {
         // Only create a command handle if setup was successful
@@ -710,15 +740,19 @@ esp_err_t i2c_dev_write(const i2c_dev_t *dev, const void *out_reg, size_t out_re
     return err;
 }
 
-esp_err_t i2c_dev_write_reg(const i2c_dev_t *dev, uint8_t reg, const void *out_data, size_t out_size)
+esp_err_t i2c_dev_write_reg(i2c_dev_t *dev, uint8_t reg, const void *out_data, size_t out_size)
 {
-    if (!dev || !out_data || !out_size)
+    if (!out_data || !out_size)
         return ESP_ERR_INVALID_ARG;
+
+    esp_err_t v = validate_device(dev);
+    if (v != ESP_OK)
+        return v;
 
     SEMAPHORE_TAKE(dev->port);
 
     // Use a local status variable to track errors
-    esp_err_t err = i2c_setup_port((i2c_dev_t *)dev);
+    esp_err_t err = i2c_setup_port(dev);
     if (err == ESP_OK)
     {
         // Only create a command handle if setup was successful
@@ -748,15 +782,19 @@ esp_err_t i2c_dev_write_reg(const i2c_dev_t *dev, uint8_t reg, const void *out_d
     return err;
 }
 
-esp_err_t i2c_dev_read_reg(const i2c_dev_t *dev, uint8_t reg, void *in_data, size_t in_size)
+esp_err_t i2c_dev_read_reg(i2c_dev_t *dev, uint8_t reg, void *in_data, size_t in_size)
 {
-    if (!dev || !in_data || !in_size)
+    if (!in_data || !in_size)
         return ESP_ERR_INVALID_ARG;
+
+    esp_err_t v = validate_device(dev);
+    if (v != ESP_OK)
+        return v;
 
     SEMAPHORE_TAKE(dev->port);
 
     // Use a local status variable to track errors
-    esp_err_t err = i2c_setup_port((i2c_dev_t *)dev);
+    esp_err_t err = i2c_setup_port(dev);
     if (err == ESP_OK)
     {
         // Only create a command handle if setup was successful
@@ -786,7 +824,7 @@ esp_err_t i2c_dev_read_reg(const i2c_dev_t *dev, uint8_t reg, void *in_data, siz
 }
 
 // Implementation of i2c_dev_check_present (updated version of i2c_dev_probe) using legacy I2C driver
-esp_err_t i2c_dev_check_present(const i2c_dev_t *dev)
+esp_err_t i2c_dev_check_present(i2c_dev_t *dev)
 {
     if (!dev)
         return ESP_ERR_INVALID_ARG;

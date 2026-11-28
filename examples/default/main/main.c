@@ -8,9 +8,7 @@ void task(void *ignore)
     i2c_dev_t dev = { 0 };
     dev.cfg.sda_io_num = CONFIG_EXAMPLE_I2C_MASTER_SDA;
     dev.cfg.scl_io_num = CONFIG_EXAMPLE_I2C_MASTER_SCL;
-#if HELPER_TARGET_IS_ESP32
     dev.cfg.master.clk_speed = CONFIG_EXAMPLE_I2C_CLOCK_HZ; // 100kHz
-#endif
     while (1)
     {
         esp_err_t res;
