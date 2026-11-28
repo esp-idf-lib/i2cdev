@@ -263,7 +263,9 @@ esp_err_t i2cdev_done(void);
  *       operation on the device, not before this call.
  *
  * @note This call only creates the per-device mutex and normalises
- *       dev->addr_bit_len: it does not touch the bus. The port mutexes are
+ *       dev->addr_bit_len and the default pins: a descriptor with both pins at
+ *       0 gets -1, the "use the Kconfig default" marker, in every build. It
+ *       does not touch the bus. The port mutexes are
  *       created by i2cdev_init(), the bus is created lazily by the first
  *       operation on the port (i2c_dev_check_present() and i2c_dev_probe()
  *       create the bus as well), and the device handle is added to the bus on

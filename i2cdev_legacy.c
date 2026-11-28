@@ -322,16 +322,18 @@ esp_err_t i2c_dev_create_mutex(i2c_dev_t *dev)
     if (!dev)
         return ESP_ERR_INVALID_ARG;
 
-#if !CONFIG_I2CDEV_NOLOCK
-    ESP_LOGV(TAG, "[0x%02x at %d] Creating device mutex", dev->addr, dev->port);
-
-    // Initialize device pins to -1 to ensure consistent pattern with new driver
+    // Initialize device pins to -1 to ensure consistent pattern with new driver.
+    // This must run in both locking modes, otherwise a descriptor with zero
+    // pins looks like a request for the default pins in the no-lock build.
     if (dev->sda_pin == 0 && dev->scl_pin == 0)
     {
         dev->sda_pin = -1;
         dev->scl_pin = -1;
         ESP_LOGD(TAG, "[0x%02x at %d] Initialized pins to -1", dev->addr, dev->port);
     }
+
+#if !CONFIG_I2CDEV_NOLOCK
+    ESP_LOGV(TAG, "[0x%02x at %d] Creating device mutex", dev->addr, dev->port);
 
     if (dev->mutex)
     {
@@ -343,7 +345,7 @@ esp_err_t i2c_dev_create_mutex(i2c_dev_t *dev)
     if (!dev->mutex)
     {
         ESP_LOGE(TAG, "[0x%02x at %d] Could not create device mutex", dev->addr, dev->port);
-        return ESP_FAIL;
+        return ESP_ERR_NO_MEM;
     }
 
 #endif
@@ -451,8 +453,7 @@ inline static bool cfg_equal(const i2c_config_t *a, const i2c_config_t *b)
  * 1. Determining which pins to use (from device or config)
  * 2. Validating pin configuration
  * 3. Installing/configuring the I2C driver if not already done
- * 4. Managing reference counting for the port
- * 5. Setting up clock stretching timeout
+ * 4. Setting up clock stretching timeout
  *
  * This is a critical function that must succeed before any I2C operations
  * can be performed with a device.
