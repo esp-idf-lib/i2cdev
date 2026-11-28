@@ -105,9 +105,9 @@ void app_main(void)
     /* 2. The first operation on the port creates the bus. Whether the device
      * answers is irrelevant here: the bus exists after the call either way. */
     ESP_ERROR_CHECK(i2c_dev_create_mutex(&sensor));
-    (void)i2c_dev_check_present(&sensor);
+    const esp_err_t probe_err = i2c_dev_probe(&sensor, I2C_DEV_READ);
     ESP_LOGI(TAG, "i2cdev device 0x%02x on port %d: %s", sensor.addr, sensor.port,
-             i2c_dev_probe(&sensor, I2C_DEV_READ) == ESP_OK ? "present" : "absent");
+             esp_err_to_name(probe_err));
 
     /* 3. The handle to share. It belongs to i2cdev: do not delete it yourself. */
     i2c_master_bus_handle_t bus = NULL;
@@ -117,8 +117,8 @@ void app_main(void)
     /* 4. The other component joins the bus. */
     other_driver_t other = { 0 };
     ESP_ERROR_CHECK(other_driver_init(&other, bus, CONFIG_EXAMPLE_OTHER_ADDR, CONFIG_EXAMPLE_I2C_CLOCK_HZ));
-    ESP_LOGI(TAG, "other driver 0x%02x joined: %s", other.addr,
-             i2c_master_probe(bus, other.addr, CONFIG_I2CDEV_TIMEOUT) == ESP_OK ? "present" : "absent");
+    const esp_err_t joined_err = i2c_master_probe(bus, other.addr, CONFIG_I2CDEV_TIMEOUT);
+    ESP_LOGI(TAG, "other driver 0x%02x joined: %s", other.addr, esp_err_to_name(joined_err));
 
     /* Both sides of the bus, one after another. The bus lock serializes them,
      * so this loop cannot garble a transfer. */
