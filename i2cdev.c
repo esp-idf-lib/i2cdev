@@ -34,6 +34,7 @@
 
 #include "i2cdev.h"
 #include <driver/i2c_master.h>
+#include <esp_idf_version.h>
 #include <esp_log.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -56,6 +57,15 @@ static const char *TAG = "i2cdev";
 #define I2C_ADDR_BIT_LEN_10 1
 #endif
 
+// i2c_master_get_bus_handle() first appeared in ESP-IDF v5.3.2 (it is missing
+// in v5.3.0 and v5.3.1). Without it a bus installed by someone else cannot be
+// looked up, and i2cdev keeps creating its own bus as before.
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 3, 2)
+#define I2CDEV_HAVE_GET_BUS_HANDLE 1
+#else
+#define I2CDEV_HAVE_GET_BUS_HANDLE 0
+#endif
+
 #define I2C_DEFAULT_FREQ_HZ         400000
 #define I2C_MAX_RETRIES             3
 #define I2C_RETRY_BASE_DELAY_MS     20
@@ -74,6 +84,8 @@ typedef struct
     SemaphoreHandle_t lock;             // Mutex for exclusive access to this port's state
     i2c_master_bus_handle_t bus_handle; // Handle to the initialized I2C master bus
     bool installed;                     // Flag indicating if the bus for this port has been installed
+    bool external;                      // The bus was installed by someone else and only adopted: never delete it
+    i2c_master_bus_handle_t last_deleted; // Handle of the bus that i2cdev_done() deleted last, never adopted again
     int sda_pin_current;                // Actual SDA pin the bus was initialized with
     int scl_pin_current;                // Actual SCL pin the bus was initialized with
     i2c_dev_node_t *devices;            // Devices added to this bus, newest first
@@ -165,6 +177,7 @@ esp_err_t i2cdev_init(void)
         if (!i2c_ports[i].installed)
         {
             i2c_ports[i].bus_handle = NULL;
+            i2c_ports[i].external = false;
             i2c_ports[i].sda_pin_current = -1;
             i2c_ports[i].scl_pin_current = -1;
             free_device_list(&i2c_ports[i]);
@@ -374,6 +387,63 @@ static esp_err_t i2c_setup_port(i2c_dev_t *dev) // dev is non-const to update de
 
     if (!port_state->installed)
     {
+#if I2CDEV_HAVE_GET_BUS_HANDLE
+        // Adopt a bus that someone else (the application, another component)
+        // has already installed on this port: i2c_new_master_bus() would fail
+        // with ESP_ERR_INVALID_STATE. i2c_master_get_bus_handle() returns
+        // ESP_ERR_INVALID_STATE when the port is free and ESP_ERR_INVALID_ARG
+        // for a bad port number; both lead to the normal installation below,
+        // which reports its own error.
+        //
+        // ESP_OK with a NULL handle means that the port is taken by something
+        // that is not an I2C master bus. It is not adopted, and
+        // i2c_new_master_bus() is NOT tried either: on a port that is in use, a
+        // failed call tears down the pins of the occupant.
+        //
+        // Limitation: on ESP-IDF 5.3.2 up to 6.1 the driver does not clear the
+        // handle it returns when a bus is deleted (upstream master does, in
+        // i2c_master_bus_destroy()), so a stale handle can come back. The handle
+        // of the bus that i2cdev_done() deleted itself is remembered and is not
+        // adopted again. A handle freed by someone else cannot be recognised.
+        i2c_master_bus_handle_t existing = NULL;
+        if (i2c_master_get_bus_handle(dev->port, &existing) == ESP_OK)
+        {
+            if (!existing)
+            {
+                ESP_LOGE(TAG, "[Port %d] Port used by a non-master I2C driver", dev->port);
+                res = ESP_ERR_INVALID_STATE;
+                goto out;
+            }
+            if (existing == port_state->last_deleted)
+            {
+                // The driver says the port is occupied but returns the handle
+                // that i2cdev deleted: do not touch it (a heap reuse of the same
+                // address by a new external bus is refused too).
+                ESP_LOGE(TAG, "[Port %d] Port is occupied, but the bus handle %p is the one i2cdev deleted", dev->port, existing);
+                res = ESP_ERR_INVALID_STATE;
+                goto out;
+            }
+
+            // The handle is opaque: the pins, the bus clock source and the
+            // pullups of the external bus are unknown here, and the ones in
+            // dev->cfg are not applied. The external configuration stays as it
+            // is. Only the per-device speed (cfg.master.clk_speed) still applies,
+            // because it belongs to the device added on the bus.
+            ESP_LOGW(TAG,
+                     "[Port %d] Using the I2C master bus installed elsewhere (Handle: %p). "
+                     "The pins and pullups of the device descriptors are ignored for this port",
+                     dev->port, existing);
+            port_state->bus_handle = existing;
+            port_state->external = true;
+            port_state->installed = true;
+            port_state->sda_pin_current = -1; // unknown
+            port_state->scl_pin_current = -1;
+            dev->sda_pin = -1;
+            dev->scl_pin = -1;
+            goto out;
+        }
+#endif
+
         // Pin Selection Logic: Use device-specified pins, fallback to Kconfig defaults if -1
         gpio_num_t sda_pin = (dev->cfg.sda_io_num == (gpio_num_t) -1) ? (gpio_num_t)CONFIG_I2CDEV_DEFAULT_SDA_PIN : dev->cfg.sda_io_num;
         gpio_num_t scl_pin = (dev->cfg.scl_io_num == (gpio_num_t) -1) ? (gpio_num_t)CONFIG_I2CDEV_DEFAULT_SCL_PIN : dev->cfg.scl_io_num;
@@ -487,6 +557,13 @@ static esp_err_t i2c_setup_port(i2c_dev_t *dev) // dev is non-const to update de
     else
     {
         ESP_LOGV(TAG, "[Port %d] Port already installed (SDA=%d, SCL=%d, Handle: %p).", dev->port, port_state->sda_pin_current, port_state->scl_pin_current, port_state->bus_handle);
+        // An adopted bus has unknown pins, so there is nothing to compare with.
+        if (port_state->external)
+        {
+            dev->sda_pin = -1;
+            dev->scl_pin = -1;
+            goto out;
+        }
         // Pin Consistency Check: For subsequent devices, ensure pins match already-configured bus
         gpio_num_t sda_desired = (dev->cfg.sda_io_num == (gpio_num_t) -1) ? (gpio_num_t)port_state->sda_pin_current : dev->cfg.sda_io_num;
         gpio_num_t scl_desired = (dev->cfg.scl_io_num == (gpio_num_t) -1) ? (gpio_num_t)port_state->scl_pin_current : dev->cfg.scl_io_num;
@@ -507,6 +584,7 @@ static esp_err_t i2c_setup_port(i2c_dev_t *dev) // dev is non-const to update de
         // The bus outlives individual devices: it is deleted in i2cdev_done()
     }
 
+out:
     xSemaphoreGive(port_state->lock);
     ESP_LOGV(TAG, "[Port %d] Port setup finished with res %d.", dev->port, res);
     return res;
@@ -956,7 +1034,15 @@ esp_err_t i2cdev_done(void)
                 }
             }
 
-            if (released)
+            if (released && i2c_ports[i].external)
+            {
+                // Adopted bus: its owner deletes it, after i2cdev_done().
+                ESP_LOGV(TAG, "[Port %d] Releasing adopted bus handle %p (not deleted)", i, i2c_ports[i].bus_handle);
+                i2c_ports[i].installed = false;
+                i2c_ports[i].external = false;
+                i2c_ports[i].bus_handle = NULL;
+            }
+            else if (released)
             {
                 ESP_LOGV(TAG, "[Port %d] Deleting master bus handle %p...", i, i2c_ports[i].bus_handle);
                 esp_err_t del_res = i2c_del_master_bus(i2c_ports[i].bus_handle);
@@ -972,6 +1058,7 @@ esp_err_t i2cdev_done(void)
                 }
                 else
                 {
+                    i2c_ports[i].last_deleted = i2c_ports[i].bus_handle;
                     i2c_ports[i].installed = false;
                     i2c_ports[i].bus_handle = NULL;
                 }
