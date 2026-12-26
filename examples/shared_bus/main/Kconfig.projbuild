@@ -1,5 +1,15 @@
 menu "Shared bus example"
 
+    config EXAMPLE_APP_INSTALLS_BUS
+        bool "The application installs the bus first"
+        default n
+        help
+            Off: i2cdev creates the bus and the example asks it for the handle.
+            On: the example calls i2c_new_master_bus() itself, i2cdev finds the
+            bus already installed and adopts it (ESP-IDF 5.3.2 or newer), and
+            the example deletes the bus after i2cdev_done(). Needs ESP-IDF 5.3.2
+            or newer: the build stops with #error on older versions.
+
     config EXAMPLE_I2C_CLOCK_HZ
         int "I2C clock frequency, Hz"
         default 100000

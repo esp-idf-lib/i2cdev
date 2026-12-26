@@ -220,14 +220,16 @@ What is shared and what is not:
   under ``I2C_DEV_TAKE_MUTEX()``/``I2C_DEV_GIVE_MUTEX()``, and the other component
   serializes access to its own device handle.
 
-The handle belongs to i2cdev: do not call ``i2c_del_master_bus()`` on it. Devices
+If i2cdev created the bus, the handle belongs to i2cdev: do not call
+``i2c_del_master_bus()`` on it (a bus that i2cdev adopted belongs to its owner,
+see below). Devices
 added by the other component are unknown to i2cdev, so the cleanup order is:
 
 .. code-block:: c
 
     esp_lcd_panel_io_del(io_handle);   /* the external device leaves the bus */
     i2c_dev_delete_mutex(&sensor);     /* the i2cdev device leaves the bus */
-    i2cdev_done();                     /* now the bus is deleted */
+    i2cdev_done();                     /* now the bus is deleted (if i2cdev created it) */
 
 **This requires the new driver.** The legacy ``driver/i2c.h`` driver owns the port
 through ``i2c_driver_install()`` and has no bus handle to share, so
@@ -240,6 +242,48 @@ A complete, runnable version of the snippet above is in
 ``examples/shared_bus``: i2cdev probes its device, a ten-line stand-in for a
 third-party component adds its own device to the same bus, and the loop uses
 both.
+
+**The other way round: the application installs the bus first.** If the port
+already has an I2C master bus when the first i2cdev operation runs (the
+application called ``i2c_new_master_bus()``, or another component did), i2cdev
+does not create a second one, which would fail with ``ESP_ERR_INVALID_STATE``. It
+looks the bus up with ``i2c_master_get_bus_handle()`` and adopts it. This needs
+ESP-IDF 5.3.2 or newer; on 5.3.0 and 5.3.1 the function does not exist and the
+bus must be left to i2cdev.
+
+.. code-block:: c
+
+    i2c_master_bus_config_t cfg = { .i2c_port = I2C_NUM_0, /* pins, clock source... */ };
+    i2c_master_bus_handle_t bus;
+    ESP_ERROR_CHECK(i2c_new_master_bus(&cfg, &bus));   /* the application owns it */
+
+    i2cdev_init();
+    i2c_dev_create_mutex(&sensor);
+    (void)i2c_dev_check_present(&sensor);             /* first operation: adopts the bus */
+    /* ... use the sensor, the application keeps using `bus` as well ... */
+    i2c_dev_delete_mutex(&sensor);
+    i2cdev_done();                                     /* releases the bus, does not delete it */
+    ESP_ERROR_CHECK(i2c_del_master_bus(bus));          /* the owner deletes it, last */
+
+An adopted bus keeps the configuration it was installed with. The handle is
+opaque, so i2cdev cannot read its pins, and it does not try to reconfigure it:
+the pins and pullup flags of the ``i2c_dev_t`` descriptors are ignored for that
+port (a warning is logged once, when the bus is adopted, and ``sda_pin`` /
+``scl_pin`` of the descriptors read -1). The per-device speed
+``cfg.master.clk_speed`` still applies, since it belongs to the device added on
+the bus. ``i2cdev_done()`` removes the devices i2cdev added and forgets the
+handle, but never calls ``i2c_del_master_bus()`` on an adopted bus.
+
+Note that ESP-IDF 5.3.2 to 6.1 itself logs an error ("this port has not been
+initialized") from ``i2c_master_get_bus_handle()`` whenever the port is still
+free and i2cdev goes on to create the bus; it is harmless. Newer releases log it
+at debug level.
+
+Two limits: if the port is used by a driver that is not an I2C master bus,
+i2cdev returns ``ESP_ERR_INVALID_STATE`` and does not try to install its own.
+And on ESP-IDF 5.3.2 to 6.1 the driver does not clear a deleted bus handle, so a
+bus that the application deleted before the first i2cdev operation can come back
+as a dangling handle; delete the bus only after ``i2cdev_done()``.
 
 Configuration
 -------------

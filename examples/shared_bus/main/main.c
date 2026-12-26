@@ -16,8 +16,8 @@
  *   3. i2cdev_get_shared_handle(port, &bus) - now the handle is available;
  *   4. hand the handle to the other component;
  *   5. remove the other component's devices and only then call i2cdev_done():
- *      the bus is deleted with it, and i2cdev does not know about devices that
- *      it did not create.
+ *      the bus is deleted with it (unless the application installed it, see
+ *      below), and i2cdev does not know about devices that it did not create.
  *
  * What is serialized and what is not: the ESP-IDF driver takes the bus lock
  * around every transfer, so transactions of i2cdev devices and of the other
@@ -26,6 +26,13 @@
  * mutex (I2C_DEV_TAKE_MUTEX/I2C_DEV_GIVE_MUTEX), and the other component
  * serializes access to its own device handle.
  *
+ * The other direction is supported as well: when CONFIG_EXAMPLE_APP_INSTALLS_BUS
+ * is set, the application calls i2c_new_master_bus() first. i2cdev finds the
+ * bus already installed on the port (i2c_master_get_bus_handle(), ESP-IDF 5.3.2
+ * and newer), adopts it, and never deletes it: the application does that after
+ * i2cdev_done(). The pins and pullups of the adopted bus stay the ones of the
+ * application, the ones in the i2c_dev_t are ignored.
+ *
  * This only works with the new i2c_master driver. The legacy `driver/i2c.h`
  * driver owns the port through i2c_driver_install() and provides no bus handle
  * to share, so i2cdev_get_shared_handle() returns ESP_ERR_NOT_SUPPORTED there,
@@ -33,14 +40,20 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 
 #include <driver/i2c_master.h>
+#include <esp_idf_version.h>
 #include <esp_log.h>
 
 #include <i2cdev.h>
+
+#if CONFIG_EXAMPLE_APP_INSTALLS_BUS && ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(5, 3, 2)
+#error "EXAMPLE_APP_INSTALLS_BUS needs ESP-IDF 5.3.2 or newer (i2c_master_get_bus_handle())"
+#endif
 
 static const char *TAG = "shared_bus";
 
@@ -99,20 +112,46 @@ static esp_err_t other_driver_free(other_driver_t *drv)
 
 void app_main(void)
 {
+#if CONFIG_EXAMPLE_APP_INSTALLS_BUS
+    /* 0. The application installs the bus before i2cdev touches the port. It
+     * owns the bus and deletes it at the end, after i2cdev_done(). */
+    const i2c_master_bus_config_t app_bus_cfg =
+    {
+        .i2c_port = I2C_NUM_0,
+        .sda_io_num = CONFIG_EXAMPLE_I2C_MASTER_SDA,
+        .scl_io_num = CONFIG_EXAMPLE_I2C_MASTER_SCL,
+        .clk_source = I2C_CLK_SRC_DEFAULT,
+        .glitch_ignore_cnt = 7,
+        .flags.enable_internal_pullup = true,
+    };
+    i2c_master_bus_handle_t app_bus = NULL;
+    ESP_ERROR_CHECK(i2c_new_master_bus(&app_bus_cfg, &app_bus));
+#endif
+
     /* 1. The subsystem: mutexes, port bookkeeping. No bus yet. */
     ESP_ERROR_CHECK(i2cdev_init());
 
-    /* 2. The first operation on the port creates the bus. Whether the device
-     * answers is irrelevant here: the bus exists after the call either way. */
+    /* 2. The first operation on the port creates the bus, or adopts the
+     * application's one. Whether the device answers is irrelevant here: the
+     * bus is in place after the call either way. */
     ESP_ERROR_CHECK(i2c_dev_create_mutex(&sensor));
     const esp_err_t probe_err = i2c_dev_probe(&sensor, I2C_DEV_READ);
     ESP_LOGI(TAG, "i2cdev device 0x%02x on port %d: %s", sensor.addr, sensor.port,
              esp_err_to_name(probe_err));
 
-    /* 3. The handle to share. It belongs to i2cdev: do not delete it yourself. */
+    /* 3. The handle to share. If i2cdev created the bus, it belongs to i2cdev:
+     * do not delete it yourself. An adopted bus belongs to the application. */
     i2c_master_bus_handle_t bus = NULL;
     ESP_ERROR_CHECK(i2cdev_get_shared_handle(I2C_NUM_0, (void **)&bus));
     ESP_LOGI(TAG, "shared bus handle: %p", bus);
+#if CONFIG_EXAMPLE_APP_INSTALLS_BUS
+    /* i2cdev adopted the application's bus instead of creating its own. */
+    if (bus != app_bus)
+    {
+        ESP_LOGE(TAG, "i2cdev did not adopt the application bus (%p != %p)", bus, app_bus);
+        abort();
+    }
+#endif
 
     /* 4. The other component joins the bus. */
     other_driver_t other = { 0 };
@@ -136,10 +175,15 @@ void app_main(void)
     }
 
     /* 5. Cleanup, in this order: the external device, then the i2cdev devices,
-     * then the subsystem that owns the bus. */
+     * then the subsystem (which deletes the bus only if it created it). */
     ESP_ERROR_CHECK(other_driver_free(&other));
     i2c_dev_delete_mutex(&sensor);
     i2cdev_done();
+
+#if CONFIG_EXAMPLE_APP_INSTALLS_BUS
+    /* An adopted bus is not deleted by i2cdev_done(): its owner does it. */
+    ESP_ERROR_CHECK(i2c_del_master_bus(app_bus));
+#endif
 
     ESP_LOGI(TAG, "done");
 }

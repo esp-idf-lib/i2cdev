@@ -141,8 +141,9 @@ typedef enum
  *
  * AUTO-POPULATED (library fills these):
  * - dev->dev_handle: device handle, created lazily, modern driver only
- * - dev->sda_pin: actual SDA pin used by the bus
- * - dev->scl_pin: actual SCL pin used by the bus
+ * - dev->sda_pin: actual SDA pin used by the bus, -1 if the bus was installed
+ *   outside of i2cdev and adopted (its pins are unknown)
+ * - dev->scl_pin: actual SCL pin used by the bus, -1 as above
  *
  * @note dev->mutex is NOT populated automatically: it is created by
  *       i2c_dev_create_mutex() and does not exist at all in the legacy
@@ -239,6 +240,12 @@ esp_err_t i2cdev_init(void);
  *          while another task is still using the component: a transaction that
  *          has already started is not waited for. Stop the users of i2cdev
  *          first, then call i2cdev_done().
+ *
+ * @note A bus that i2cdev adopted instead of creating (the port already had an
+ *       I2C master bus when the first operation ran, new driver on ESP-IDF
+ *       5.3.2 or newer) is released here but not deleted: delete it with
+ *       i2c_del_master_bus() yourself, after this call. Deleting it before
+ *       i2cdev_done() leaves i2cdev with a dangling handle.
  *
  * @note Cleanup is best effort and may be partial. If a bus or one of its
  *       devices cannot be released (for example, the bus was handed out via
@@ -470,6 +477,12 @@ esp_err_t i2c_dev_write_reg(i2c_dev_t *dev, uint8_t reg, const void *data, size_
  * devices added by an external component are unknown to i2cdev, so removing
  * them stays the caller's job (see the cleanup step in the example).
  *
+ * @note The bus may also be one that i2cdev adopted: if the port already had
+ *       an I2C master bus when the first operation ran (ESP-IDF 5.3.2 or newer),
+ *       i2cdev uses that bus and this function returns its handle. Step 2 of
+ *       the pattern below is the same in that case; only the ownership differs
+ *       (see the warning at the end).
+ *
  * @note USAGE PATTERN:
  * 1. Initialize i2cdev subsystem with i2cdev_init()
  * 2. Create at least one i2c_dev_t device on the desired port and perform at least
@@ -533,8 +546,11 @@ esp_err_t i2c_dev_write_reg(i2c_dev_t *dev, uint8_t reg, const void *data, size_
  * @return ESP_ERR_INVALID_STATE if i2cdev_init() was not called or bus for this port is not initialized yet
  * @return ESP_ERR_TIMEOUT if port mutex could not be acquired
  *
- * @warning The returned handle is managed by i2cdev. Do NOT call i2c_del_master_bus()
- *          on it directly: the bus lives until i2cdev_done(), which releases it.
+ * @warning If i2cdev created the bus, the handle is managed by i2cdev: do NOT
+ *          call i2c_del_master_bus() on it directly, the bus lives until
+ *          i2cdev_done(), which deletes it. If the bus was adopted, it belongs
+ *          to whoever installed it: i2cdev_done() only releases it, and its
+ *          owner deletes it afterwards.
  */
 esp_err_t i2cdev_get_shared_handle(i2c_port_t port, void **bus_handle);
 

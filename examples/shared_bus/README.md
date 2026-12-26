@@ -45,8 +45,19 @@ i2cdev:
 ```c
 esp_lcd_panel_io_del(io_handle);   /* the external device leaves the bus */
 i2c_dev_delete_mutex(&sensor);     /* the i2cdev device leaves the bus */
-i2cdev_done();                     /* now the bus is deleted */
+i2cdev_done();                     /* now the bus is deleted (if i2cdev created it) */
 ```
+
+## The application installs the bus first
+
+Set `EXAMPLE_APP_INSTALLS_BUS` in `menuconfig` and the example does it the other
+way round: `app_main()` calls `i2c_new_master_bus()` itself, before
+`i2cdev_init()`. The first i2cdev operation finds the bus on the port
+(`i2c_master_get_bus_handle()`, ESP-IDF 5.3.2 or newer), logs one warning and
+adopts it, and `i2cdev_get_shared_handle()` returns the application's own handle.
+The pins and pullups of the adopted bus stay as the application configured them:
+those in the `i2c_dev_t` are ignored. `i2cdev_done()` never deletes an adopted
+bus, so the example calls `i2c_del_master_bus()` after it.
 
 ## This needs the new driver
 
@@ -84,6 +95,7 @@ I (342) shared_bus: 0: i2cdev probe ESP_OK, other driver read 0x01: ESP_OK (0x85
 | `EXAMPLE_OTHER_ADDR` | 0x48 | Address the stand-in driver uses |
 | `EXAMPLE_OTHER_REG` | 0x01 | Register it reads |
 | `EXAMPLE_ROUNDS` | 5 | How many rounds to run |
+| `EXAMPLE_APP_INSTALLS_BUS` | off | The application installs the bus, i2cdev adopts it |
 
 The pins are declared in `main/Kconfig.projbuild`, so the defaults are the usual
 ones for the selected chip and the example builds on its own, without the rest of
